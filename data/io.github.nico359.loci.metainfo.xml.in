@@ -59,6 +59,19 @@
 
 
   <releases>
+        <release version="0.4.1" date="2026-12-29">
+      <description translate="no">
+        <p>Reliability, battery and pinch-zoom fixes</p>
+        <ul>
+          <li>Updated libshumate to 1.7.1, fixing crashes when zooming or swiping while the map is still coasting</li>
+          <li>Pause the location stream when the app is backgrounded and no navigation is active, saving battery</li>
+          <li>Cancel superseded route, reroute and search requests and prevent stale routes from being started</li>
+          <li>Fix leaked navigation timers and make navigation rendering lighter on phone hardware</li>
+          <li>Improve accessibility labels and touch target sizes</li>
+          <li>Update Rust dependencies and reduce memory/allocation overhead</li>
+        </ul>
+      </description>
+    </release>
         <release version="0.4.0" date="2026-10-17">
       <description translate="no">
         <p>Navigation, search and offline quality-of-life</p>
