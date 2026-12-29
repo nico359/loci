@@ -76,10 +76,13 @@ impl LociWindow {
         let imp = self.imp();
         imp.navigation_gen.set(imp.navigation_gen.get() + 1);
         imp.nav_arriving.set(false);
+        if let Some(old_task) = imp.reroute_task.borrow_mut().take() {
+            old_task.abort();
+        }
         *imp.nav_destination.borrow_mut() = Some(destination);
         imp.is_rerouting.set(false);
         *imp.last_reroute_at.borrow_mut() = None;
-        *imp.reroute_result.lock().unwrap() = None;
+        *imp.reroute_result.lock().unwrap_or_else(|e| e.into_inner()) = None;
 
         let controller = Arc::new(NavigationController::new(route, config));
         glib::g_debug!("loci", "[nav] NavigationController created, calling get_initial_state...");
@@ -98,7 +101,7 @@ impl LociWindow {
 
         // Store first state
         {
-            let mut state_lock = imp.nav_state.lock().unwrap();
+            let mut state_lock = imp.nav_state.lock().unwrap_or_else(|e| e.into_inner());
             *state_lock = Some(first_state.clone());
         }
 
@@ -249,7 +252,7 @@ impl LociWindow {
 
         // If a reroute just completed, swap in the new controller and reset state.
         {
-            let mut slot = imp.reroute_result.lock().unwrap();
+            let mut slot = imp.reroute_result.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(new_route) = slot.take() {
                 drop(slot);
                 let new_controller = Arc::new(NavigationController::new(
@@ -265,12 +268,10 @@ impl LociWindow {
                 });
                 if let Some(layer) = imp.route_layer.borrow().clone() {
                     layer.remove_all();
-                    for c in &new_route.geometry {
-                        layer.add_node(&shumate::Coordinate::new_full(c.lat, c.lng));
-                    }
+                    super::route::draw_route_geometry(&layer, &new_route.geometry);
                 }
                 *imp.nav_controller.borrow_mut() = Some(new_controller);
-                *imp.nav_state.lock().unwrap() = Some(first_state.clone());
+                *imp.nav_state.lock().unwrap_or_else(|e| e.into_inner()) = Some(first_state.clone());
                 imp.is_rerouting.set(false);
                 Self::update_nav_banner(imp, &first_state);
                 *imp.current_location.borrow_mut() = Some((lat, lon));
@@ -286,7 +287,7 @@ impl LociWindow {
 
         // Update navigation state
         let new_state = {
-            let mut state_lock = imp.nav_state.lock().unwrap();
+            let mut state_lock = imp.nav_state.lock().unwrap_or_else(|e| e.into_inner());
             let Some(old_state) = state_lock.take() else {
                 return;
             };
@@ -417,8 +418,11 @@ impl LociWindow {
                     let map_profile = *imp.map_profile.borrow();
                     let window_weak = glib::SendWeakRef::from(self.downgrade());
                     let nav_gen = imp.navigation_gen.get();
-                    std::thread::spawn(move || {
-                        let route = crate::sources::route(map_profile, from, dest, profile);
+                    if let Some(old_task) = imp.reroute_task.borrow_mut().take() {
+                        old_task.abort();
+                    }
+                    let handle = crate::net::spawn(async move {
+                        let route = crate::sources::route(map_profile, from, dest, profile).await;
                         if route.is_none() {
                             glib::g_warning!("loci", "[nav] reroute request failed");
                         }
@@ -432,7 +436,7 @@ impl LociWindow {
                                 return;
                             }
                             if let Some(route) = route {
-                                *imp.reroute_result.lock().unwrap() = Some(route);
+                                *imp.reroute_result.lock().unwrap_or_else(|e| e.into_inner()) = Some(route);
                             } else {
                                 // Clear the in-flight flag so a later fix can retry
                                 // instead of being stuck in "Rerouting…" forever.
@@ -440,6 +444,7 @@ impl LociWindow {
                             }
                         });
                     });
+                    *imp.reroute_task.borrow_mut() = Some(handle);
                 }
             }
         }
@@ -510,9 +515,12 @@ impl LociWindow {
                 let Some(window) = window_weak.upgrade() else { return };
                 let imp = window.imp();
                 imp.route_preview_revealer.set_reveal_child(false);
-                // Invalidate any in-flight route request so it cannot repopulate
-                // the preview after the user cancelled it.
+                // Invalidate and abort any in-flight route request so it cannot
+                // repopulate the preview after the user cancelled it.
                 imp.route_request_gen.set(imp.route_request_gen.get() + 1);
+                if let Some(old_task) = imp.route_task.borrow_mut().take() {
+                    old_task.abort();
+                }
                 *imp.pending_route.borrow_mut() = None;
                 *imp.pending_origin.borrow_mut() = None;
                 *imp.preview_destination.borrow_mut() = None;
@@ -530,11 +538,17 @@ impl LociWindow {
         let imp = self.imp();
         imp.navigation_gen.set(imp.navigation_gen.get() + 1);
         imp.nav_arriving.set(false);
+        if let Some(old_task) = imp.reroute_task.borrow_mut().take() {
+            old_task.abort();
+        }
+        if let Some(old_task) = imp.route_task.borrow_mut().take() {
+            old_task.abort();
+        }
         imp.nav_banner_revealer.set_reveal_child(false);
         imp.nav_remaining_distance_label.set_text("");
         imp.nav_remaining_time_label.set_text("");
         *imp.nav_controller.borrow_mut() = None;
-        *imp.nav_state.lock().unwrap() = None;
+        *imp.nav_state.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *imp.pending_route.borrow_mut() = None;
         *imp.pending_origin.borrow_mut() = None;
         *imp.last_nav_pos.borrow_mut() = None;
@@ -550,7 +564,7 @@ impl LociWindow {
         *imp.nav_destination.borrow_mut() = None;
         *imp.last_reroute_at.borrow_mut() = None;
         imp.is_rerouting.set(false);
-        *imp.reroute_result.lock().unwrap() = None;
+        *imp.reroute_result.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.remove_render_timer();
         imp.route_geometry.borrow_mut().clear();
         *imp.last_dot_pos.borrow_mut() = None;
@@ -831,7 +845,9 @@ fn advance_along_polyline(polyline: &[(f64, f64)], from: (f64, f64), distance: f
         }
         prev = next;
     }
-    let (_, seg, t) = best.unwrap();
+    let Some((_, seg, t)) = best else {
+        return from;
+    };
 
     let seg_len = {
         let a = to_xy(polyline[seg]);
@@ -853,7 +869,7 @@ fn advance_along_polyline(polyline: &[(f64, f64)], from: (f64, f64), distance: f
         remaining -= len;
         i += 1;
     }
-    *polyline.last().unwrap()
+    polyline.last().copied().unwrap_or(from)
 }
 
 /// Target zoom for navigation: slower travel zooms in, faster travel zooms out.

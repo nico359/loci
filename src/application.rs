@@ -58,13 +58,15 @@ mod imp {
                     .add_resource_path("/io/github/nico359/loci/icons");
             }
             // Load stylesheet after GTK is initialized
-            let provider = gtk::CssProvider::new();
-            provider.load_from_resource("/io/github/nico359/loci/style.css");
-            gtk::style_context_add_provider_for_display(
-                &gdk::Display::default().expect("no display"),
-                &provider,
-                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-            );
+            if let Some(display) = gdk::Display::default() {
+                let provider = gtk::CssProvider::new();
+                provider.load_from_resource("/io/github/nico359/loci/style.css");
+                gtk::style_context_add_provider_for_display(
+                    &display,
+                    &provider,
+                    gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+                );
+            }
         }
 
         // We connect to the activate callback to create a window when the application
@@ -117,7 +119,9 @@ impl LociApplication {
     }
 
     fn show_about(&self) {
-        let window = self.active_window().unwrap();
+        let Some(window) = self.active_window() else {
+            return;
+        };
         let comments = gettext("A turn-by-turn navigation app for mobile Linux.\n\nBuilt with the assistance of AI (GitHub Copilot CLI, powered by Claude).");
         let about = adw::AboutDialog::builder()
             .application_name("Loci")

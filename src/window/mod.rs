@@ -209,6 +209,10 @@ mod imp {
         // portal session is currently meant to be streaming.
         pub location_commands: RefCell<Option<tokio::sync::mpsc::UnboundedSender<crate::location::LocationCommand>>>,
         pub location_streaming: std::cell::Cell<bool>,
+        // Abortable network tasks, cancelled when superseded or stopped.
+        pub route_task: RefCell<Option<tokio::task::JoinHandle<()>>>,
+        pub reroute_task: RefCell<Option<tokio::task::JoinHandle<()>>>,
+        pub map_source_task: RefCell<Option<tokio::task::JoinHandle<()>>>,
     }
 
     #[glib::object_subclass]
@@ -238,6 +242,7 @@ mod imp {
             self.obj().setup_place_panel();
             self.obj().setup_location();
             self.obj().setup_navigation();
+            self.obj().setup_accessibility();
         }
     }
 
@@ -259,6 +264,33 @@ impl LociWindow {
         glib::Object::builder()
             .property("application", application)
             .build()
+    }
+
+    /// Give icon-only controls an accessible name derived from their tooltip
+    /// (already translated by the template), and label the search entry.
+    pub(super) fn setup_accessibility(&self) {
+        let imp = self.imp();
+        for widget in [
+            imp.directions_button.upcast_ref::<gtk::Widget>(),
+            imp.location_button.upcast_ref::<gtk::Widget>(),
+            imp.zoom_in_button.upcast_ref::<gtk::Widget>(),
+            imp.zoom_out_button.upcast_ref::<gtk::Widget>(),
+            imp.nav_stop_button.upcast_ref::<gtk::Widget>(),
+            imp.place_close_button.upcast_ref::<gtk::Widget>(),
+            imp.planner_close_button.upcast_ref::<gtk::Widget>(),
+            imp.route_cancel_button.upcast_ref::<gtk::Widget>(),
+            imp.route_mode_car_button.upcast_ref::<gtk::Widget>(),
+            imp.route_mode_bike_button.upcast_ref::<gtk::Widget>(),
+            imp.route_mode_foot_button.upcast_ref::<gtk::Widget>(),
+        ] {
+            if let Some(label) = widget.tooltip_text() {
+                widget.update_property(&[gtk::accessible::Property::Label(&label)]);
+            }
+        }
+        if let Some(label) = imp.search_entry.placeholder_text() {
+            imp.search_entry
+                .update_property(&[gtk::accessible::Property::Label(&label)]);
+        }
     }
 
     fn setup_actions(&self) {

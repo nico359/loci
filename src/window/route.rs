@@ -15,9 +15,21 @@ use gettextrs::gettext;
 use adw::subclass::prelude::*;
 use gtk::glib;
 
-use crate::util::{format_distance, format_duration};
+use crate::util::{format_distance, format_duration, simplify_polyline};
 
 use super::{imp, LociWindow};
+
+/// Add a simplified route polyline to the map layer. Simplification keeps
+/// node counts (and redraw cost) reasonable for long routes.
+pub(super) fn draw_route_geometry(
+    layer: &shumate::PathLayer,
+    geometry: &[ferrostar::models::GeographicCoordinate],
+) {
+    let points: Vec<(f64, f64)> = geometry.iter().map(|c| (c.lat, c.lng)).collect();
+    for (lat, lon) in simplify_polyline(&points, 4.0) {
+        layer.add_node(&shumate::Coordinate::new_full(lat, lon));
+    }
+}
 
 impl LociWindow {
     pub(super) fn update_route_preview_labels(imp: &imp::LociWindow) {
@@ -65,13 +77,16 @@ impl LociWindow {
         // Invalidate any older in-flight routing request and remember this one.
         let gen = imp.route_request_gen.get() + 1;
         imp.route_request_gen.set(gen);
+        if let Some(old_task) = imp.route_task.borrow_mut().take() {
+            old_task.abort();
+        }
 
         let profile = imp.current_profile.get();
         let map_profile = *imp.map_profile.borrow();
         let window_weak = glib::SendWeakRef::from(self.downgrade());
 
-        std::thread::spawn(move || {
-            let route = crate::sources::route(map_profile, origin, destination, profile);
+        let handle = crate::net::spawn(async move {
+            let route = crate::sources::route(map_profile, origin, destination, profile).await;
             glib::MainContext::default().invoke(move || {
                 let Some(window) = window_weak.into_weak_ref().upgrade() else {
                     return;
@@ -99,10 +114,7 @@ impl LociWindow {
                 let layer_opt = imp.route_layer.borrow().clone();
                 if let Some(layer) = layer_opt {
                     layer.remove_all();
-                    for c in &route.geometry {
-                        let node = shumate::Coordinate::new_full(c.lat, c.lng);
-                        layer.add_node(&node);
-                    }
+                    draw_route_geometry(&layer, &route.geometry);
                 }
 
                 // Compute totals from steps
@@ -129,6 +141,7 @@ impl LociWindow {
                 ));
             });
         });
+        *imp.route_task.borrow_mut() = Some(handle);
     }
 
 }

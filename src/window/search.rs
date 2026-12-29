@@ -51,9 +51,10 @@ impl LociWindow {
                     let dest_name = feat.name.clone();
 
                     // Pan map and place marker
-                    let viewport = imp.map.viewport().expect("no viewport");
-                    viewport.set_zoom_level(14.0);
-                    viewport.set_location(lat, lon);
+                    if let Some(viewport) = imp.map.viewport() {
+                        viewport.set_zoom_level(14.0);
+                        viewport.set_location(lat, lon);
+                    }
 
                     if let Some(layer) = imp.marker_layer.borrow().as_ref() {
                         layer.remove_all();
@@ -165,9 +166,10 @@ impl LociWindow {
                     imp.planner_to_entry.set_text(&feat.name);
 
                     // Pan map to destination
-                    let viewport = imp.map.viewport().expect("no viewport");
-                    viewport.set_zoom_level(14.0);
-                    viewport.set_location(feat.lat, feat.lon);
+                    if let Some(viewport) = imp.map.viewport() {
+                        viewport.set_zoom_level(14.0);
+                        viewport.set_location(feat.lat, feat.lon);
+                    }
                 }
             },
         );
@@ -341,6 +343,38 @@ where
     let search_gen: std::rc::Rc<std::cell::Cell<u64>> =
         std::rc::Rc::new(std::cell::Cell::new(0));
 
+    // At most one search request is in flight; superseded ones are aborted.
+    let search_task: std::rc::Rc<std::cell::RefCell<Option<tokio::task::JoinHandle<()>>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(None));
+    let cancel_search = {
+        let search_task = search_task.clone();
+        std::rc::Rc::new(move || {
+            if let Some(handle) = search_task.borrow_mut().take() {
+                handle.abort();
+            }
+        })
+    };
+    let spawn_search = {
+        let search_task = search_task.clone();
+        let tx = tx.clone();
+        std::rc::Rc::new(
+            move |query: String,
+                  profile: MapProfile,
+                  near: Option<(f64, f64)>,
+                  gen: u64| {
+                if let Some(handle) = search_task.borrow_mut().take() {
+                    handle.abort();
+                }
+                let tx = tx.clone();
+                let handle = crate::net::spawn(async move {
+                    let results = crate::sources::search(profile, &query, near).await;
+                    let _ = tx.send((gen, results));
+                });
+                *search_task.borrow_mut() = Some(handle);
+            },
+        )
+    };
+
     // Results are delivered asynchronously on the main loop; each one carries
     // the generation of the query that produced it so stale responses are
     // simply dropped. No polling timer is needed.
@@ -370,9 +404,11 @@ where
             let render = render.clone();
             let sp = suppress_popup.clone();
             let sg = search_gen.clone();
+            let cancel_search = cancel_search.clone();
             move |_| {
                 ef.set(true);
                 sg.set(sg.get() + 1);
+                cancel_search();
                 // With an empty field, offer the recently used places.
                 if entry.text().is_empty() {
                     sp.set(false);
@@ -385,12 +421,14 @@ where
             let popover = popover.clone();
             let sg = search_gen.clone();
             let sp = suppress_popup.clone();
+            let cancel_search = cancel_search.clone();
             move |_| {
                 ef.set(false);
                 popover.popdown();
-                // Invalidate any in-flight debounce so stale results are
-                // discarded by the poll loop even after focus returns.
+                // Invalidate and abort any in-flight search or debounce so
+                // stale results are discarded even after focus returns.
                 sg.set(sg.get() + 1);
+                cancel_search();
                 // Also reset suppress_popup so the entry is ready next time.
                 sp.set(false);
             }
@@ -400,33 +438,30 @@ where
 
     // Search on Enter
     entry.connect_activate_cb({
-        let tx = tx.clone();
         let entry = entry.clone();
         let get_profile = get_profile.clone();
         let search_gen = search_gen.clone();
+        let spawn_search = spawn_search.clone();
         move || {
             let query = entry.text().to_string();
             if query.is_empty() { return; }
             let gen = search_gen.get() + 1;
             search_gen.set(gen);
-            let tx = tx.clone();
             let (profile, near) = get_profile();
-            std::thread::spawn(move || {
-                let results = crate::sources::search(profile, &query, near);
-                let _ = tx.send((gen, results));
-            });
+            spawn_search(query, profile, near, gen);
         }
     });
 
     // Debounced search-as-you-type
     entry.connect_changed({
-        let tx = tx.clone();
         let popover = popover.clone();
         let suppress = suppress.clone();
         let suppress_popup = suppress_popup.clone();
         let search_gen = search_gen.clone();
         let entry = entry.clone();
         let render = render.clone();
+        let cancel_search = cancel_search.clone();
+        let spawn_search = spawn_search.clone();
         move |_| {
             // Ignore programmatic text changes (e.g. set_text after selection)
             if suppress.get() {
@@ -439,27 +474,26 @@ where
             if query.is_empty() {
                 // Cancel any in-flight query and offer recent places again.
                 search_gen.set(search_gen.get() + 1);
+                cancel_search();
                 render(crate::history::load());
                 return;
             }
             if query.len() < 3 {
                 search_gen.set(search_gen.get() + 1);
+                cancel_search();
                 popover.popdown();
                 return;
             }
             let gen = search_gen.get() + 1;
             search_gen.set(gen);
-            let tx = tx.clone();
+            cancel_search();
             let sg = search_gen.clone();
             let get_profile = get_profile.clone();
+            let spawn_search = spawn_search.clone();
             glib::timeout_add_local_once(std::time::Duration::from_millis(400), move || {
                 if sg.get() != gen { return; }
-                let tx = tx.clone();
                 let (profile, near) = get_profile();
-                std::thread::spawn(move || {
-                    let results = crate::sources::search(profile, &query, near);
-                    let _ = tx.send((gen, results));
-                });
+                spawn_search(query, profile, near, gen);
             });
         }
     });
@@ -471,6 +505,7 @@ where
         let results_store = results_store.clone();
         let entry = entry.clone();
         let search_gen = search_gen.clone();
+        let cancel_search = cancel_search.clone();
         move |_, row| {
             let results = results_store.borrow();
             if let Some(feat) = results.get(row.index() as usize) {
@@ -478,6 +513,7 @@ where
                 drop(results);
                 suppress_popup.set(true); // block any in-flight search from re-opening
                 search_gen.set(search_gen.get() + 1);
+                cancel_search();
                 popover.popdown();
                 crate::history::record(&feat);
                 on_select(feat);

@@ -73,9 +73,8 @@ impl PhotonFeature {
 }
 
 /// Search Photon (https://photon.komoot.io) and return up to 5 results.
-/// Blocking — call from a background thread.
-pub fn search(query: &str, near: Option<(f64, f64)>) -> Vec<PhotonFeature> {
-    let client = crate::routing::http_client();
+pub async fn search(query: &str, near: Option<(f64, f64)>) -> Vec<PhotonFeature> {
+    let client = crate::net::client();
 
     let mut params: Vec<(&str, String)> =
         vec![("q", query.to_owned()), ("limit", "6".to_owned())];
@@ -84,30 +83,34 @@ pub fn search(query: &str, near: Option<(f64, f64)>) -> Vec<PhotonFeature> {
         params.push(("lon", lon.to_string()));
     }
 
-    let results = client
+    let mut results = Vec::new();
+    if let Ok(response) = client
         .get("https://photon.komoot.io/api/")
         .query(&params)
         .send()
-        .and_then(|r| r.json::<serde_json::Value>())
-        .ok()
-        .and_then(|v| v["features"].as_array().cloned())
-        .unwrap_or_default()
-        .iter()
-        .filter_map(PhotonFeature::from_value)
-        .collect();
+        .await
+    {
+        if let Ok(value) = response.json::<serde_json::Value>().await {
+            if let Some(features) = value["features"].as_array() {
+                results = features
+                    .iter()
+                    .filter_map(PhotonFeature::from_value)
+                    .collect();
+            }
+        }
+    }
 
     dedup(results).into_iter().take(5).collect()
 }
 
 /// Search OSM Scout Server's local geocoder and return up to 5 results.
-/// Blocking — call from a background thread.
 ///
 /// libosmscout's location search ignores the location-bias parameters (only
 /// Scout's geocoder-nlp backend uses them) and ranks globally, so we fetch a
 /// large candidate set and rank by distance ourselves. Its parser also does
 /// not fold the German sharp s, so `ß` is normalized to `ss`.
-pub(crate) fn search_scout(query: &str, near: Option<(f64, f64)>) -> Vec<PhotonFeature> {
-    let client = crate::routing::http_client();
+pub(crate) async fn search_scout(query: &str, near: Option<(f64, f64)>) -> Vec<PhotonFeature> {
+    let client = crate::net::client();
     let normalized = normalize_query(query);
 
     // Scout ranks globally and truncates to `limit`, so the nearest match can
@@ -119,7 +122,7 @@ pub(crate) fn search_scout(query: &str, near: Option<(f64, f64)>) -> Vec<PhotonF
     const WIDE: usize = 2000;
     const CLOSE_M: f64 = 5_000.0;
 
-    let mut items = scout_fetch(client, &normalized, near, PAGE);
+    let mut items = scout_fetch(client, &normalized, near, PAGE).await;
     if let Some((lat, lon)) = near {
         if items.len() >= PAGE {
             let nearest = items
@@ -131,7 +134,7 @@ pub(crate) fn search_scout(query: &str, near: Option<(f64, f64)>) -> Vec<PhotonF
                 })
                 .fold(f64::INFINITY, f64::min);
             if nearest > CLOSE_M {
-                let wide = scout_fetch(client, &normalized, near, WIDE);
+                let wide = scout_fetch(client, &normalized, near, WIDE).await;
                 if wide.len() > items.len() {
                     items = wide;
                 }
@@ -169,8 +172,8 @@ pub(crate) fn search_scout(query: &str, near: Option<(f64, f64)>) -> Vec<PhotonF
 }
 
 /// Fetch a Scout search page, preferring v2 and falling back to v1.
-fn scout_fetch(
-    client: &reqwest::blocking::Client,
+async fn scout_fetch(
+    client: &reqwest::Client,
     query: &str,
     near: Option<(f64, f64)>,
     limit: usize,
@@ -190,8 +193,8 @@ fn scout_fetch(
         "http://localhost:8553/v2/search",
         "http://localhost:8553/v1/search",
     ] {
-        if let Ok(response) = client.get(endpoint).query(&params).send() {
-            if let Ok(value) = response.json::<serde_json::Value>() {
+        if let Ok(response) = client.get(endpoint).query(&params).send().await {
+            if let Ok(value) = response.json::<serde_json::Value>().await {
                 let items = scout_items(value);
                 if !items.is_empty() {
                     return items;

@@ -23,6 +23,7 @@ mod config;
 mod geocoding;
 mod history;
 mod location;
+mod net;
 mod routing;
 mod settings;
 mod sources;

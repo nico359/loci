@@ -61,6 +61,68 @@ pub enum Units {
     Imperial,
 }
 
+/// Ramer-Douglas-Peucker simplification in a local metric plane. Keeps the
+/// endpoints and any point further than `tolerance_m` from the simplified line.
+pub(crate) fn simplify_polyline(points: &[(f64, f64)], tolerance_m: f64) -> Vec<(f64, f64)> {
+    if points.len() <= 2 || tolerance_m <= 0.0 {
+        return points.to_vec();
+    }
+
+    let lat0 = points[0].0;
+    let lon0 = points[0].1;
+    let m_per_deg_lat = 111_320.0;
+    let m_per_deg_lon = (111_320.0 * lat0.to_radians().cos()).max(1.0);
+    let xy: Vec<(f64, f64)> = points
+        .iter()
+        .map(|&(lat, lon)| ((lon - lon0) * m_per_deg_lon, (lat - lat0) * m_per_deg_lat))
+        .collect();
+
+    let mut keep = vec![false; points.len()];
+    keep[0] = true;
+    keep[points.len() - 1] = true;
+    let mut stack = vec![(0usize, points.len() - 1)];
+    let tol2 = tolerance_m * tolerance_m;
+
+    while let Some((start, end)) = stack.pop() {
+        if end <= start + 1 {
+            continue;
+        }
+        let (ax, ay) = xy[start];
+        let (bx, by) = xy[end];
+        let (dx, dy) = (bx - ax, by - ay);
+        let len2 = dx * dx + dy * dy;
+
+        let mut max_dist2 = -1.0;
+        let mut max_index = start;
+        for (i, &(px, py)) in xy.iter().enumerate().take(end).skip(start + 1) {
+            let dist2 = if len2 > 0.0 {
+                let t = (((px - ax) * dx + (py - ay) * dy) / len2).clamp(0.0, 1.0);
+                let qx = ax + dx * t;
+                let qy = ay + dy * t;
+                (px - qx).powi(2) + (py - qy).powi(2)
+            } else {
+                (px - ax).powi(2) + (py - ay).powi(2)
+            };
+            if dist2 > max_dist2 {
+                max_dist2 = dist2;
+                max_index = i;
+            }
+        }
+
+        if max_dist2 > tol2 {
+            keep[max_index] = true;
+            stack.push((start, max_index));
+            stack.push((max_index, end));
+        }
+    }
+
+    points
+        .iter()
+        .zip(keep)
+        .filter_map(|(point, kept)| kept.then_some(*point))
+        .collect()
+}
+
 /// Formats a distance in metres according to `units`.
 pub(crate) fn format_distance(meters: f64, units: Units) -> String {
     match units {
@@ -143,5 +205,18 @@ mod tests {
         assert_eq!(capitalize("restaurant"), "Restaurant");
         assert_eq!(capitalize("fast_food"), "Fast food");
         assert_eq!(capitalize(""), "");
+    }
+    #[test]
+    fn simplify_polyline_drops_collinear_points() {
+        let line = [(0.0, 0.0), (0.0001, 0.0), (0.0002, 0.0), (0.0003, 0.0)];
+        let out = simplify_polyline(&line, 2.0);
+        assert_eq!(out, vec![(0.0, 0.0), (0.0003, 0.0)]);
+    }
+
+    #[test]
+    fn simplify_polyline_keeps_significant_bend() {
+        let line = [(0.0, 0.0), (0.0005, 0.0005), (0.001, 0.0)];
+        let out = simplify_polyline(&line, 2.0);
+        assert_eq!(out, line.to_vec());
     }
 }

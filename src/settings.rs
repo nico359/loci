@@ -31,32 +31,40 @@ use crate::util::Units;
 
 const APP_ID: &str = "io.github.nico359.loci";
 
-fn settings() -> gio::Settings {
-    gio::Settings::new(APP_ID)
+thread_local! {
+    static SETTINGS: gio::Settings = gio::Settings::new(APP_ID);
+}
+
+fn with_settings<R>(f: impl FnOnce(&gio::Settings) -> R) -> R {
+    SETTINGS.with(f)
 }
 
 /// The persisted map profile.
 pub(crate) fn map_profile() -> MapProfile {
-    MapProfile::from_setting(settings().string("map-profile").as_str())
+    with_settings(|s| MapProfile::from_setting(s.string("map-profile").as_str()))
 }
 
 pub(crate) fn set_map_profile(profile: MapProfile) {
-    let _ = settings().set_string("map-profile", profile.setting_value());
+    with_settings(|s| {
+        let _ = s.set_string("map-profile", profile.setting_value());
+    });
 }
 
 /// The last viewed map position as `(lat, lon)`, if one was ever stored.
 pub(crate) fn last_position() -> Option<(f64, f64)> {
-    let raw = settings().string("last-location");
+    let raw = with_settings(|s| s.string("last-location"));
     let (lat, lon) = raw.split_once(',')?;
     Some((lat.trim().parse().ok()?, lon.trim().parse().ok()?))
 }
 
 pub(crate) fn set_last_position(lat: f64, lon: f64) {
-    let _ = settings().set_string("last-location", &format!("{lat},{lon}"));
+    with_settings(|s| {
+        let _ = s.set_string("last-location", &format!("{lat},{lon}"));
+    });
 }
 
 pub(crate) fn last_zoom() -> f64 {
-    let zoom = settings().double("last-zoom");
+    let zoom = with_settings(|s| s.double("last-zoom"));
     if (1.0..=20.0).contains(&zoom) {
         zoom
     } else {
@@ -65,16 +73,20 @@ pub(crate) fn last_zoom() -> f64 {
 }
 
 pub(crate) fn set_last_zoom(zoom: f64) {
-    let _ = settings().set_double("last-zoom", zoom);
+    with_settings(|s| {
+        let _ = s.set_double("last-zoom", zoom);
+    });
 }
 
 /// The units preference as stored: `"auto"`, `"metric"` or `"imperial"`.
 pub(crate) fn units_preference() -> String {
-    settings().string("units").to_string()
+    with_settings(|s| s.string("units").to_string())
 }
 
 pub(crate) fn set_units_preference(preference: &str) {
-    let _ = settings().set_string("units", preference);
+    with_settings(|s| {
+        let _ = s.set_string("units", preference);
+    });
 }
 
 /// The resolved distance units, applying the locale when the preference is
@@ -90,13 +102,16 @@ pub(crate) fn units() -> Units {
 /// Units implied by the locale. Only a few countries still use imperial /
 /// US customary units for road distances.
 fn locale_units() -> Units {
-    const IMPERIAL_COUNTRIES: [&str; 3] = ["US", "LR", "MM"];
-    for name in gtk::glib::language_names() {
-        if let Some(country) = name.split('_').nth(1) {
-            if IMPERIAL_COUNTRIES.contains(&country.to_ascii_uppercase().as_str()) {
-                return Units::Imperial;
+    static AUTO_UNITS: std::sync::OnceLock<Units> = std::sync::OnceLock::new();
+    *AUTO_UNITS.get_or_init(|| {
+        const IMPERIAL_COUNTRIES: [&str; 3] = ["US", "LR", "MM"];
+        for name in gtk::glib::language_names() {
+            if let Some(country) = name.split('_').nth(1) {
+                if IMPERIAL_COUNTRIES.contains(&country.to_ascii_uppercase().as_str()) {
+                    return Units::Imperial;
+                }
             }
         }
-    }
-    Units::Metric
+        Units::Metric
+    })
 }

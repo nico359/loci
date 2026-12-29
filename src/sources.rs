@@ -91,8 +91,7 @@ impl TravelMode {
 }
 
 /// Compute a route with the selected backend.
-/// Blocking — call from a background thread.
-pub fn route(
+pub async fn route(
     profile: MapProfile,
     origin: (f64, f64),
     destination: (f64, f64),
@@ -101,22 +100,21 @@ pub fn route(
     let mode = travel_mode.as_str();
     match profile {
         MapProfile::Online => {
-            routing::get_route(origin, destination, routing::DEFAULT_OSRM_BASE_URL, mode)
+            routing::get_route(origin, destination, routing::DEFAULT_OSRM_BASE_URL, mode).await
         }
-        MapProfile::Offline => routing::get_route_valhalla(origin, destination, mode),
+        MapProfile::Offline => routing::get_route_valhalla(origin, destination, mode).await,
     }
 }
 
 /// Geocode a query with the selected backend.
-/// Blocking — call from a background thread.
-pub fn search(
+pub async fn search(
     profile: MapProfile,
     query: &str,
     near: Option<(f64, f64)>,
 ) -> Vec<PhotonFeature> {
     match profile {
-        MapProfile::Online => geocoding::search(query, near),
-        MapProfile::Offline => geocoding::search_scout(query, near),
+        MapProfile::Online => geocoding::search(query, near).await,
+        MapProfile::Offline => geocoding::search_scout(query, near).await,
     }
 }
 

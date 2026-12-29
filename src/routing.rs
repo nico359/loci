@@ -27,25 +27,43 @@ use ferrostar::models::{BoundingBox, GeographicCoordinate, ManeuverModifier, Man
 /// Base URL for the OSRM routing service.
 pub const DEFAULT_OSRM_BASE_URL: &str = "https://routing.openstreetmap.de";
 
-/// Shared blocking HTTP client used by every network call in the app.
-///
-/// Always sends a descriptive `User-Agent`: public endpoints (notably the
-/// FOSSGIS OSRM instance at routing.openstreetmap.de) reject anonymous requests
-/// with `403 Forbidden`. Reusing a single client also gives us connection
-/// pooling and a request timeout instead of a fresh TLS handshake per call.
-pub(crate) fn http_client() -> &'static reqwest::blocking::Client {
-    static CLIENT: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::blocking::Client::builder()
-            .user_agent(concat!(
-                "loci/",
-                env!("CARGO_PKG_VERSION"),
-                " (+https://github.com/nico359/loci)"
-            ))
-            .timeout(std::time::Duration::from_secs(15))
-            .build()
-            .expect("failed to build reqwest client")
-    })
+// Minimal typed views of the OSRM response fields we need for instruction
+// synthesis. Deserializing only these fields avoids building a full JSON
+// Value tree (and cloning the step arrays) on top of Ferrostar's parse.
+#[derive(serde::Deserialize)]
+struct OsrmRawResponse {
+    #[serde(default)]
+    routes: Vec<OsrmRawRoute>,
+}
+
+#[derive(serde::Deserialize)]
+struct OsrmRawRoute {
+    #[serde(default)]
+    legs: Vec<OsrmRawLeg>,
+}
+
+#[derive(serde::Deserialize)]
+struct OsrmRawLeg {
+    #[serde(default)]
+    steps: Vec<OsrmRawStep>,
+}
+
+#[derive(serde::Deserialize, Default)]
+struct OsrmRawStep {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    maneuver: OsrmRawManeuver,
+}
+
+#[derive(serde::Deserialize, Default)]
+struct OsrmRawManeuver {
+    #[serde(rename = "type", default)]
+    kind: String,
+    #[serde(default)]
+    modifier: String,
+    #[serde(default)]
+    exit: Option<u64>,
 }
 
 /// Request a route from `origin` to `destination` using OSRM.
@@ -53,7 +71,7 @@ pub(crate) fn http_client() -> &'static reqwest::blocking::Client {
 /// `origin` and `destination` are `(lat, lon)` pairs.
 /// The `profile` is the OSRM vehicle profile: `"car"`, `"bike"`, or `"foot"`.
 /// Returns the first Route on success.
-pub fn get_route(
+pub async fn get_route(
     origin: (f64, f64),
     destination: (f64, f64),
     osrm_base_url: &str,
@@ -70,11 +88,11 @@ pub fn get_route(
 
     glib::g_debug!("loci", "[routing] GET {url}");
 
-    let client = http_client();
-    let bytes = match client.get(&url).send() {
+    let client = crate::net::client();
+    let bytes = match client.get(&url).send().await {
         Ok(resp) => {
             let status = resp.status();
-            let bytes = resp.bytes().ok()?;
+            let bytes = resp.bytes().await.ok()?;
             if !status.is_success() {
                 glib::g_warning!("loci", "[routing] OSRM error {status}: {}", String::from_utf8_lossy(&bytes));
                 return None;
@@ -89,6 +107,20 @@ pub fn get_route(
 
     glib::g_debug!("loci", "[routing] response {} bytes", bytes.len());
 
+    // Extract only the raw maneuver metadata we need for synthesized
+    // instructions before handing the bytes to Ferrostar.
+    let raw_steps: Vec<OsrmRawStep> = serde_json::from_slice::<OsrmRawResponse>(&bytes)
+        .ok()
+        .and_then(|response| response.routes.into_iter().next())
+        .map(|route| {
+            route
+                .legs
+                .into_iter()
+                .flat_map(|leg| leg.steps)
+                .collect()
+        })
+        .unwrap_or_default();
+
     // Standard OSRM uses polyline precision 5.
     let mut routes = match OsrmResponseParser::new(5).parse_response(bytes.to_vec()) {
         Ok(routes) => {
@@ -102,62 +134,47 @@ pub fn get_route(
     };
 
     // Standard OSRM doesn't include pre-synthesized instruction text or banner instructions.
-    // Parse the raw JSON to extract maneuver type/modifier/road-name and synthesize them.
-    if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-        let raw_steps: Vec<serde_json::Value> = json["routes"]
-            .as_array()
-            .and_then(|r| r.first())
-            .and_then(|r| r["legs"].as_array())
-            .map(|legs| {
-                legs.iter()
-                    .flat_map(|leg| leg["steps"].as_array().cloned().unwrap_or_default())
-                    .collect()
-            })
-            .unwrap_or_default();
+    if let Some(route) = routes.first_mut() {
+        for (i, (step, raw)) in route.steps.iter_mut().zip(raw_steps.iter()).enumerate() {
+            let mtype = parse_maneuver_type(&raw.maneuver.kind);
+            let mmod = parse_maneuver_modifier(&raw.maneuver.modifier);
+            let road_name = raw.name.trim();
+            // step.instruction is the maneuver that started this step (already done);
+            // it serves as the fallback label for the current road.
+            step.instruction =
+                synthesize_instruction(mtype, mmod, road_name, raw.maneuver.exit);
 
-        if let Some(route) = routes.first_mut() {
-            for (i, (step, raw)) in route.steps.iter_mut().zip(raw_steps.iter()).enumerate() {
-                let maneuver = &raw["maneuver"];
-                let mtype_str = maneuver["type"].as_str().unwrap_or("");
-                let mmod_str = maneuver["modifier"].as_str().unwrap_or("");
-                let road_name = raw["name"].as_str().unwrap_or("").trim();
-                let exit_num = maneuver["exit"].as_u64();
+            // Visual instruction: preview the NEXT step's maneuver, triggered near
+            // the end of the current step.  In OSRM format the maneuver is at the
+            // *start* of each step, so the action the user needs to prepare for
+            // while travelling step[i] is the maneuver that opens step[i+1].
+            if let Some(next_raw) = raw_steps.get(i + 1) {
+                let next_mtype = parse_maneuver_type(&next_raw.maneuver.kind);
+                let next_mmod = parse_maneuver_modifier(&next_raw.maneuver.modifier);
+                let next_road = next_raw.name.trim();
+                let next_text = synthesize_instruction(
+                    next_mtype,
+                    next_mmod,
+                    next_road,
+                    next_raw.maneuver.exit,
+                );
 
-                let mtype = parse_maneuver_type(mtype_str);
-                let mmod = parse_maneuver_modifier(mmod_str);
-                // step.instruction is the maneuver that started this step (already done);
-                // it serves as the fallback label for the current road.
-                step.instruction = synthesize_instruction(mtype, mmod, road_name, exit_num);
-
-                // Visual instruction: preview the NEXT step's maneuver, triggered near
-                // the end of the current step.  In OSRM format the maneuver is at the
-                // *start* of each step, so the action the user needs to prepare for
-                // while travelling step[i] is the maneuver that opens step[i+1].
-                if let Some(next_raw) = raw_steps.get(i + 1) {
-                    let nm = &next_raw["maneuver"];
-                    let next_mtype = parse_maneuver_type(nm["type"].as_str().unwrap_or(""));
-                    let next_mmod  = parse_maneuver_modifier(nm["modifier"].as_str().unwrap_or(""));
-                    let next_road  = next_raw["name"].as_str().unwrap_or("").trim();
-                    let next_exit  = nm["exit"].as_u64();
-                    let next_text  = synthesize_instruction(next_mtype, next_mmod, next_road, next_exit);
-
-                    let trigger = (step.distance * 0.3).clamp(30.0, 250.0);
-                    step.visual_instructions = vec![VisualInstruction {
-                        primary_content: VisualInstructionContent {
-                            text: next_text,
-                            maneuver_type: next_mtype,
-                            maneuver_modifier: next_mmod,
-                            roundabout_exit_degrees: None,
-                            lane_info: None,
-                            exit_numbers: vec![],
-                        },
-                        secondary_content: None,
-                        sub_content: None,
-                        trigger_distance_before_maneuver: trigger,
-                    }];
-                }
-                // Last step (arrive) needs no visual instruction.
+                let trigger = (step.distance * 0.3).clamp(30.0, 250.0);
+                step.visual_instructions = vec![VisualInstruction {
+                    primary_content: VisualInstructionContent {
+                        text: next_text,
+                        maneuver_type: next_mtype,
+                        maneuver_modifier: next_mmod,
+                        roundabout_exit_degrees: None,
+                        lane_info: None,
+                        exit_numbers: vec![],
+                    },
+                    secondary_content: None,
+                    sub_content: None,
+                    trigger_distance_before_maneuver: trigger,
+                }];
             }
+            // Last step (arrive) needs no visual instruction.
         }
     }
 
@@ -352,8 +369,7 @@ fn synthesize_instruction(
 }
 
 /// Route using OSM Scout Server's Valhalla endpoint (`/v2/route`).
-/// Blocking — call from a background thread.
-pub fn get_route_valhalla(
+pub async fn get_route_valhalla(
     origin: (f64, f64),
     destination: (f64, f64),
     profile: &str,
@@ -376,18 +392,19 @@ pub fn get_route_valhalla(
 
     glib::g_debug!("loci", "[routing/valhalla] POST http://localhost:8553/v2/route costing={costing}");
 
-    let client = http_client();
+    let client = crate::net::client();
     let resp = match client
         .get("http://localhost:8553/v2/route")
         .query(&[("json", body.to_string())])
         .send()
+        .await
     {
         Ok(r) => r,
         Err(e) => { glib::g_warning!("loci", "[routing/valhalla] HTTP error: {e}"); return None; }
     };
 
     let status = resp.status();
-    let bytes = resp.bytes().ok()?;
+    let bytes = resp.bytes().await.ok()?;
     if !status.is_success() {
         glib::g_warning!("loci", "[routing/valhalla] error {status}: {}", String::from_utf8_lossy(&bytes));
         return None;
@@ -419,7 +436,8 @@ fn parse_valhalla_response(bytes: &[u8]) -> Option<Route> {
         let leg_shape = leg["shape"].as_str().unwrap_or("");
         let leg_geom = decode_shape(leg_shape);
 
-        let maneuvers = leg["maneuvers"].as_array().cloned().unwrap_or_default();
+        let empty = Vec::new();
+        let maneuvers = leg["maneuvers"].as_array().unwrap_or(&empty);
         for (i, m) in maneuvers.iter().enumerate() {
             let begin_idx = m["begin_shape_index"].as_u64().unwrap_or(0) as usize;
             let end_idx = m["end_shape_index"].as_u64()
@@ -470,8 +488,19 @@ fn parse_valhalla_response(bytes: &[u8]) -> Option<Route> {
                 vec![]
             };
 
+            // Append step geometry to whole-route geometry (avoid duplicate points)
+            // before moving the owned step geometry into the step.
+            if all_geometry.is_empty() {
+                all_geometry.extend_from_slice(&step_geom);
+            } else if let Some(first) = step_geom.first() {
+                if let Some(last) = all_geometry.last() {
+                    let skip = (last.lat == first.lat && last.lng == first.lng) as usize;
+                    all_geometry.extend_from_slice(&step_geom[skip..]);
+                }
+            }
+
             all_steps.push(RouteStep {
-                geometry: step_geom.clone(),
+                geometry: step_geom,
                 distance: dist_m,
                 duration: duration_s,
                 road_name,
@@ -484,15 +513,6 @@ fn parse_valhalla_response(bytes: &[u8]) -> Option<Route> {
                 driving_side: None,
                 roundabout_exit_number: None,
             });
-
-            // Append step geometry to whole-route geometry (avoid duplicate points).
-            if all_geometry.is_empty() {
-                all_geometry.extend_from_slice(&step_geom);
-            } else if let Some(first) = step_geom.first() {
-                let last = all_geometry.last().unwrap();
-                let skip = (last.lat == first.lat && last.lng == first.lng) as usize;
-                all_geometry.extend_from_slice(&step_geom[skip..]);
-            }
         }
     }
 
@@ -505,9 +525,11 @@ fn parse_valhalla_response(bytes: &[u8]) -> Option<Route> {
         },
     );
 
+    let first = all_geometry.first().copied()?;
+    let last = all_geometry.last().copied()?;
     let waypoints = vec![
-        Waypoint { coordinate: all_geometry.first().copied().unwrap(), kind: WaypointKind::Break, properties: None },
-        Waypoint { coordinate: all_geometry.last().copied().unwrap(), kind: WaypointKind::Break, properties: None },
+        Waypoint { coordinate: first, kind: WaypointKind::Break, properties: None },
+        Waypoint { coordinate: last, kind: WaypointKind::Break, properties: None },
     ];
 
     Some(Route {

@@ -23,6 +23,9 @@ use crate::util::capitalize;
 
 use super::LociWindow;
 
+static OFFLINE_STYLE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static ONLINE_STYLE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
 impl LociWindow {
     pub(super) fn setup_map(&self) {
         let imp = self.imp();
@@ -66,8 +69,11 @@ impl LociWindow {
 
     /// Starts loading the map source matching the current profile.
     pub(super) fn start_map_source(&self) {
-        // Bump the generation so results from any in-flight source activation
-        // are discarded when the user switches profile again.
+        // Cancel previous activation work and bump the generation so late
+        // results cannot apply to the newly selected profile.
+        if let Some(old_task) = self.imp().map_source_task.borrow_mut().take() {
+            old_task.abort();
+        }
         let gen = self.imp().map_source_gen.get() + 1;
         self.imp().map_source_gen.set(gen);
         let profile = *self.imp().map_profile.borrow();
@@ -87,7 +93,7 @@ impl LociWindow {
         // name; Scout then watches NameOwnerChanged and shuts down only after we
         // disconnect — no periodic keep-alive pings needed.
         let conn = gio::bus_get_future(gio::BusType::Session);
-        let window_weak = glib::SendWeakRef::from(self.downgrade());
+        let window_weak = self.downgrade();
         glib::spawn_future_local(async move {
             if let Ok(bus) = conn.await {
                 let _ = bus.call_future(
@@ -102,28 +108,38 @@ impl LociWindow {
                 ).await;
             }
 
+            let Some(window) = window_weak.upgrade() else {
+                return;
+            };
+            let imp = window.imp();
+            if imp.map_source_gen.get() != gen || !imp.map_profile.borrow().is_offline() {
+                return;
+            }
+
             // After D-Bus activation, Scout still needs a moment to bind its HTTP port.
-            // Poll /v1/activate up to ~5 s (50 × 100 ms) on a background thread,
-            // then hand the result back to the main loop with an idle callback.
-            std::thread::spawn(move || {
-                let client = crate::routing::http_client();
+            // Poll /v1/activate up to ~5 s on the shared async runtime; the task is
+            // aborted if the user switches profile again.
+            let task_weak = glib::SendWeakRef::from(window.downgrade());
+            let handle = crate::net::spawn(async move {
+                let client = crate::net::client();
                 let mut ok = false;
                 for _ in 0..50 {
                     if let Ok(r) = client
                         .get("http://localhost:8553/v1/activate")
                         .timeout(std::time::Duration::from_millis(500))
                         .send()
+                        .await
                     {
                         if r.status().is_success() {
                             ok = true;
                             break;
                         }
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }
 
                 glib::MainContext::default().invoke(move || {
-                    let Some(window) = window_weak.into_weak_ref().upgrade() else {
+                    let Some(window) = task_weak.into_weak_ref().upgrade() else {
                         return;
                     };
                     let imp = window.imp();
@@ -131,10 +147,14 @@ impl LociWindow {
                         return;
                     }
                     if ok {
-                        let json = build_style_json(
-                            sources::OFFLINE_TILE_URL,
-                            sources::OFFLINE_GLYPH_URL,
-                        );
+                        let json = OFFLINE_STYLE
+                            .get_or_init(|| {
+                                build_style_json(
+                                    sources::OFFLINE_TILE_URL,
+                                    sources::OFFLINE_GLYPH_URL,
+                                )
+                            })
+                            .clone();
                         window.apply_renderer(json);
                     } else {
                         window.show_toast(&gettext("OSM Scout Server could not be started"));
@@ -150,6 +170,7 @@ impl LociWindow {
                     }
                 });
             });
+            *imp.map_source_task.borrow_mut() = Some(handle);
         });
     }
 
@@ -158,21 +179,30 @@ impl LociWindow {
         self.imp().toast_overlay.add_toast(toast);
     }
 
-    /// Fetches the TileJSON from OpenFreeMap on a background thread, then applies the renderer.
+    /// Fetches the TileJSON from OpenFreeMap on the shared runtime, then applies the renderer.
     pub(super) fn start_online_source(&self, gen: u64) {
+        if let Some(style) = ONLINE_STYLE.get() {
+            self.apply_renderer(style.clone());
+            return;
+        }
+
         let window_weak = glib::SendWeakRef::from(self.downgrade());
-        std::thread::spawn(move || {
-            let client = crate::routing::http_client();
-            let tile_url = client
-                .get(sources::ONLINE_TILEJSON_URL)
-                .send()
-                .and_then(|r| r.json::<serde_json::Value>())
-                .ok()
-                .and_then(|j| j["tiles"][0].as_str().map(|s| s.to_owned()))
-                .unwrap_or_else(|| {
+        let handle = crate::net::spawn(async move {
+            let client = crate::net::client();
+            let fetched_url = match client.get(sources::ONLINE_TILEJSON_URL).send().await {
+                Ok(response) => match response.json::<serde_json::Value>().await {
+                    Ok(json) => json["tiles"][0].as_str().map(str::to_owned),
+                    Err(_) => None,
+                },
+                Err(_) => None,
+            };
+            let (tile_url, from_tilejson) = match fetched_url {
+                Some(url) => (url, true),
+                None => {
                     glib::g_debug!("loci", "[tiles] TileJSON fetch failed, using fallback");
-                    sources::ONLINE_TILE_FALLBACK.to_owned()
-                });
+                    (sources::ONLINE_TILE_FALLBACK.to_owned(), false)
+                }
+            };
             let style = build_style_json(&tile_url, sources::ONLINE_GLYPH_URL);
 
             glib::MainContext::default().invoke(move || {
@@ -186,9 +216,13 @@ impl LociWindow {
                 {
                     return;
                 }
+                if from_tilejson {
+                    let _ = ONLINE_STYLE.set(style.clone());
+                }
                 window.apply_renderer(style);
             });
         });
+        *self.imp().map_source_task.borrow_mut() = Some(handle);
     }
 
     /// Installs a new VectorRenderer and, on the very first call, adds all overlay layers.
@@ -199,9 +233,12 @@ impl LociWindow {
                 imp.map.set_map_source(Some(&renderer));
 
                 if !imp.map_initialized.get() {
+                    let Some(viewport) = imp.map.viewport() else {
+                        glib::g_warning!("loci", "SimpleMap has no viewport");
+                        return;
+                    };
                     imp.map_initialized.set(true);
 
-                    let viewport = imp.map.viewport().expect("SimpleMap has no viewport");
                     let (lat, lon) = settings::last_position().unwrap_or((52.5200, 13.4050));
                     viewport.set_zoom_level(settings::last_zoom());
                     viewport.set_location(lat, lon);

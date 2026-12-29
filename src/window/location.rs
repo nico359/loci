@@ -29,14 +29,10 @@ impl LociWindow {
             tokio::sync::mpsc::unbounded_channel::<crate::location::LocationCommand>();
         *imp.location_commands.borrow_mut() = Some(cmd_tx);
 
-        // One background thread manages the portal session for the lifetime of
-        // the window; commands start and pause the stream on demand.
-        std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("tokio runtime");
-            rt.block_on(crate::location::run_location_service(tx, cmd_rx));
+        // The shared network/location runtime manages the portal session for
+        // the lifetime of the window; commands start and pause the stream.
+        crate::net::spawn(async move {
+            crate::location::run_location_service(tx, cmd_rx).await;
         });
 
         // Consume fixes as they arrive; no polling timer is needed.
