@@ -4,14 +4,14 @@ version = "0.4.0"
 edition = "2021"
 
 [dependencies]
-gettext-rs = { version = "0.8", features = ["gettext-system"] }
+gettext-rs = { version = "0.9", features = ["gettext-system"] }
 gtk = { version = "0.11", package = "gtk4", features = ["gnome_50", "v4_24"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 reqwest = { version = "0.13", features = ["rustls", "json", "query"], default-features = false }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "net", "sync", "macros"] }
-ashpd = { version = "0.13", default-features = false, features = ["tokio", "location"] }
-ferrostar = { version = "0.58", default-features = false, features = ["std"] }
+ashpd = { version = "0.14", default-features = false, features = ["tokio", "location"] }
+ferrostar = { version = "0.61", default-features = false, features = ["std"] }
 geo = "0.33"
 polyline = "0.11"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
