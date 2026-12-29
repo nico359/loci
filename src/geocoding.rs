@@ -150,12 +150,17 @@ pub(crate) fn search_scout(query: &str, near: Option<(f64, f64)>) -> Vec<PhotonF
         .collect();
 
     // Client-side distance ranking is the only bias available for libosmscout.
+    // Decorate each result with its distance once instead of recomputing the
+    // haversine trig for every comparison.
     if let Some((lat, lon)) = near {
-        results.sort_by(|a, b| {
-            haversine(lat, lon, a.lat, a.lon)
-                .partial_cmp(&haversine(lat, lon, b.lat, b.lon))
-                .unwrap_or(std::cmp::Ordering::Equal)
+        let mut ranked: Vec<(f64, PhotonFeature)> = results
+            .into_iter()
+            .map(|f| (haversine(lat, lon, f.lat, f.lon), f))
+            .collect();
+        ranked.sort_by(|a, b| {
+            a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)
         });
+        results = ranked.into_iter().map(|(_, f)| f).collect();
     }
 
     dedup(results).into_iter().take(5).collect()
@@ -185,7 +190,7 @@ fn scout_fetch(
     ] {
         if let Ok(response) = client.get(endpoint).query(&params).send() {
             if let Ok(value) = response.json::<serde_json::Value>() {
-                let items = scout_items(&value);
+                let items = scout_items(value);
                 if !items.is_empty() {
                     return items;
                 }
@@ -196,14 +201,23 @@ fn scout_fetch(
 }
 
 /// Extract the result list from either Scout response shape: a bare array,
-/// v2's `result`, or the older `results` key.
-fn scout_items(value: &serde_json::Value) -> Vec<serde_json::Value> {
-    if let Some(items) = value.as_array() {
-        items.clone()
-    } else if let Some(items) = value["result"].as_array() {
-        items.clone()
-    } else {
-        value["results"].as_array().cloned().unwrap_or_default()
+/// v2's `result`, or the older `results` key. Takes ownership of the JSON so
+/// the result array can be moved out instead of cloned.
+fn scout_items(value: serde_json::Value) -> Vec<serde_json::Value> {
+    match value {
+        serde_json::Value::Array(items) => items,
+        mut other => {
+            let key = if other.get("result").is_some() {
+                "result"
+            } else {
+                "results"
+            };
+            let taken = other.get_mut(key).and_then(|v| match v {
+                serde_json::Value::Array(items) => Some(std::mem::take(items)),
+                _ => None,
+            });
+            taken.unwrap_or_default()
+        }
     }
 }
 

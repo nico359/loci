@@ -62,6 +62,11 @@ pub(crate) fn record(feature: &PhotonFeature) {
         let _ = std::fs::create_dir_all(parent);
     }
     if let Ok(json) = serde_json::to_string(&entries) {
-        let _ = std::fs::write(path, json);
+        // Write to a temporary file and rename so a crash or power loss
+        // during the write cannot leave a truncated history file.
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(tmp, path);
+        }
     }
 }

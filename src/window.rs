@@ -23,7 +23,7 @@ use adw::subclass::prelude::*;
 use gtk::{gdk, gio, glib};
 use shumate::prelude::*;
 use std::cell::RefCell;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use crate::geocoding::PhotonFeature;
 use crate::settings;
@@ -180,14 +180,23 @@ mod imp {
         pub nav_zoom_target: std::cell::Cell<Option<f64>>,
         // Timestamp of the previous navigation fix, for a speed fallback.
         pub last_nav_fix_time: std::cell::Cell<Option<std::time::Instant>>,
-        // The 60 fps navigation render timer, installed only while navigating.
+        // The navigation render timer, installed only while navigating.
         pub render_timer: RefCell<Option<glib::SourceId>>,
-        // Feeds the single app-wide location stream into the navigation loop, so
-        // navigating never opens a second GeoClue session.
-        pub nav_fix_tx: RefCell<Option<std::sync::mpsc::Sender<(f64, f64, Option<f64>, Option<f64>)>>>,
         // Remaining route geometry, cached so the render timer can project the
         // dot along the road instead of in a straight line.
         pub route_geometry: RefCell<Vec<(f64, f64)>>,
+        // Last position written to the location marker; lets the render timer
+        // avoid forcing a redraw when the dot has not meaningfully moved.
+        pub last_dot_pos: RefCell<Option<(f64, f64)>>,
+        // Whether the first GPS fix has already auto-centred the map.
+        pub first_fix_received: std::cell::Cell<bool>,
+        // Set while the "arrived" banner is on screen, so repeated fixes do not
+        // reschedule the stop timer.
+        pub nav_arriving: std::cell::Cell<bool>,
+        // Monotonic generation counters used to discard stale async results.
+        pub navigation_gen: std::cell::Cell<u64>,
+        pub route_request_gen: std::cell::Cell<u64>,
+        pub map_source_gen: std::cell::Cell<u64>,
         // Recent raw positions with timestamps, used to derive a stable travel
         // heading when off route (where there is no route tangent to use).
         pub recent_positions: RefCell<Vec<(f64, f64, std::time::Instant)>>,
@@ -385,24 +394,28 @@ impl LociWindow {
 
     /// Starts loading the map source matching the current profile.
     fn start_map_source(&self) {
+        // Bump the generation so results from any in-flight source activation
+        // are discarded when the user switches profile again.
+        let gen = self.imp().map_source_gen.get() + 1;
+        self.imp().map_source_gen.set(gen);
         let profile = *self.imp().map_profile.borrow();
         if profile.is_offline() {
-            self.activate_scout_then_apply();
+            self.activate_scout_then_apply(gen);
         } else {
-            self.start_online_source();
+            self.start_online_source(gen);
         }
     }
 
     /// Pings OSM Scout Server via D-Bus (which auto-starts it if not running),
     /// waits for the HTTP endpoint to become ready, then applies the offline renderer.
-    fn activate_scout_then_apply(&self) {
+    fn activate_scout_then_apply(&self, gen: u64) {
         // Trigger D-Bus auto-start and register as a tracked client in one call.
         // Scout's IdleTracker keeps the server running as long as at least one
         // D-Bus client is registered. Calling Connect() registers our unique D-Bus
         // name; Scout then watches NameOwnerChanged and shuts down only after we
         // disconnect — no periodic keep-alive pings needed.
         let conn = gio::bus_get_future(gio::BusType::Session);
-        let window = self.clone();
+        let window_weak = glib::SendWeakRef::from(self.downgrade());
         glib::spawn_future_local(async move {
             if let Ok(bus) = conn.await {
                 let _ = bus.call_future(
@@ -418,25 +431,33 @@ impl LociWindow {
             }
 
             // After D-Bus activation, Scout still needs a moment to bind its HTTP port.
-            // Poll /v1/activate up to ~5 s (50 × 100 ms).
-            let result: Arc<Mutex<Option<bool>>> = Arc::new(Mutex::new(None));
-            let result_writer = Arc::clone(&result);
+            // Poll /v1/activate up to ~5 s (50 × 100 ms) on a background thread,
+            // then hand the result back to the main loop with an idle callback.
             std::thread::spawn(move || {
+                let client = crate::routing::http_client();
+                let mut ok = false;
                 for _ in 0..50 {
-                    let ok = reqwest::blocking::get("http://localhost:8553/v1/activate")
-                        .map(|r| r.status().is_success())
-                        .unwrap_or(false);
-                    if ok {
-                        *result_writer.lock().unwrap() = Some(true);
-                        return;
+                    if let Ok(r) = client
+                        .get("http://localhost:8553/v1/activate")
+                        .timeout(std::time::Duration::from_millis(500))
+                        .send()
+                    {
+                        if r.status().is_success() {
+                            ok = true;
+                            break;
+                        }
                     }
                     std::thread::sleep(std::time::Duration::from_millis(100));
                 }
-                *result_writer.lock().unwrap() = Some(false);
-            });
 
-            glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
-                if let Some(ok) = result.lock().unwrap().take() {
+                glib::MainContext::default().invoke(move || {
+                    let Some(window) = window_weak.into_weak_ref().upgrade() else {
+                        return;
+                    };
+                    let imp = window.imp();
+                    if imp.map_source_gen.get() != gen || !imp.map_profile.borrow().is_offline() {
+                        return;
+                    }
                     if ok {
                         let json = build_style_json(
                             sources::OFFLINE_TILE_URL,
@@ -451,13 +472,11 @@ impl LociWindow {
                                 a.set_state(&MapProfile::Online.setting_value().to_variant());
                             }
                         }
-                        *window.imp().map_profile.borrow_mut() = MapProfile::Online;
+                        *imp.map_profile.borrow_mut() = MapProfile::Online;
                         settings::set_map_profile(MapProfile::Online);
-                        window.start_online_source();
+                        window.start_map_source();
                     }
-                    return glib::ControlFlow::Break;
-                }
-                glib::ControlFlow::Continue
+                });
             });
         });
     }
@@ -468,11 +487,13 @@ impl LociWindow {
     }
 
     /// Fetches the TileJSON from OpenFreeMap on a background thread, then applies the renderer.
-    fn start_online_source(&self) {
-        let style_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-        let slot_writer = Arc::clone(&style_slot);
+    fn start_online_source(&self, gen: u64) {
+        let window_weak = glib::SendWeakRef::from(self.downgrade());
         std::thread::spawn(move || {
-            let tile_url = reqwest::blocking::get(sources::ONLINE_TILEJSON_URL)
+            let client = crate::routing::http_client();
+            let tile_url = client
+                .get(sources::ONLINE_TILEJSON_URL)
+                .send()
                 .and_then(|r| r.json::<serde_json::Value>())
                 .ok()
                 .and_then(|j| j["tiles"][0].as_str().map(|s| s.to_owned()))
@@ -481,20 +502,20 @@ impl LociWindow {
                     sources::ONLINE_TILE_FALLBACK.to_owned()
                 });
             let style = build_style_json(&tile_url, sources::ONLINE_GLYPH_URL);
-            *slot_writer.lock().unwrap() = Some(style);
-        });
 
-        let window = self.clone();
-        glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
-            // Cancel if the user switched to offline before the fetch completed.
-            if *window.imp().map_profile.borrow() != MapProfile::Online {
-                return glib::ControlFlow::Break;
-            }
-            if let Some(json) = style_slot.lock().unwrap().take() {
-                window.apply_renderer(json);
-                return glib::ControlFlow::Break;
-            }
-            glib::ControlFlow::Continue
+            glib::MainContext::default().invoke(move || {
+                let Some(window) = window_weak.into_weak_ref().upgrade() else {
+                    return;
+                };
+                let imp = window.imp();
+                // Discard if the user switched profile while we were fetching.
+                if imp.map_source_gen.get() != gen
+                    || *imp.map_profile.borrow() != MapProfile::Online
+                {
+                    return;
+                }
+                window.apply_renderer(style);
+            });
         });
     }
 
@@ -631,7 +652,6 @@ impl LociWindow {
         // Main search entry: on select, pan map, place marker, fetch route from GPS origin
         let suppress_search = std::rc::Rc::new(std::cell::Cell::new(false));
         attach_geocoding_popover(
-            self,
             &imp.search_entry.get(),
             suppress_search, // main search doesn't set_text, flag unused but required
             None, // no next field → dismiss keyboard after selection
@@ -712,7 +732,6 @@ impl LociWindow {
         // From entry: geocode → store planner_from_coords, then move focus to To entry
         let suppress_from = std::rc::Rc::new(std::cell::Cell::new(false));
         attach_geocoding_popover(
-            self,
             &imp.planner_from_entry.get(),
             suppress_from.clone(),
             Some(imp.planner_to_entry.get().upcast::<gtk::Widget>()), // focus To next
@@ -744,7 +763,6 @@ impl LociWindow {
         // To entry: geocode → store planner_to_coords + name, dismiss keyboard
         let suppress_to = std::rc::Rc::new(std::cell::Cell::new(false));
         attach_geocoding_popover(
-            self,
             &imp.planner_to_entry.get(),
             suppress_to.clone(),
             None, // no next field → dismiss keyboard
@@ -858,53 +876,65 @@ impl LociWindow {
 
         imp.route_preview_revealer.set_reveal_child(true);
 
+        // Invalidate any older in-flight routing request and remember this one.
+        let gen = imp.route_request_gen.get() + 1;
+        imp.route_request_gen.set(gen);
+
         let profile = imp.current_profile.borrow().clone();
         let map_profile = *imp.map_profile.borrow();
-        let (tx, rx) = std::sync::mpsc::channel::<ferrostar::models::Route>();
-        let rx = Arc::new(Mutex::new(rx));
+        let window_weak = glib::SendWeakRef::from(self.downgrade());
 
         std::thread::spawn(move || {
-            match crate::sources::route(map_profile, origin, destination, &profile) {
-                Some(route) => { let _ = tx.send(route); }
-                None => glib::g_warning!("loci", "Routing request failed"),
-            }
-        });
-
-        glib::timeout_add_local(std::time::Duration::from_millis(200), {
-            let window_weak = self.downgrade();
-            move || {
-                if let Ok(route) = rx.lock().unwrap().try_recv() {
-                    let Some(window) = window_weak.upgrade() else {
-                        return glib::ControlFlow::Break;
-                    };
-                    let imp = window.imp();
-
-                    // Draw the route geometry
-                    let layer_opt = imp.route_layer.borrow().clone();
-                    if let Some(layer) = layer_opt {
-                        layer.remove_all();
-                        for c in &route.geometry {
-                            let node = shumate::Coordinate::new_full(c.lat, c.lng);
-                            layer.add_node(&node);
-                        }
-                    }
-
-                    // Compute totals from steps
-                    let total_distance: f64 = route.steps.iter().map(|s| s.distance).sum();
-                    let total_duration: f64 = route.steps.iter().map(|s| s.duration).sum();
-
-                    imp.preview_total_distance.set(total_distance);
-                    imp.preview_total_duration.set(total_duration);
-                    Self::update_route_preview_labels(imp);
-
-                    // Store for "Start" button
-                    *imp.pending_route.borrow_mut() = Some(route);
-                    *imp.pending_origin.borrow_mut() = Some(origin);
-
-                    return glib::ControlFlow::Break;
+            let route = crate::sources::route(map_profile, origin, destination, &profile);
+            glib::MainContext::default().invoke(move || {
+                let Some(window) = window_weak.into_weak_ref().upgrade() else {
+                    return;
+                };
+                let imp = window.imp();
+                // Drop results superseded by a newer request or a cancel.
+                if imp.route_request_gen.get() != gen {
+                    return;
                 }
-                glib::ControlFlow::Continue
-            }
+
+                let Some(route) = route else {
+                    glib::g_warning!("loci", "Routing request failed");
+                    imp.route_distance_label.set_text("—");
+                    imp.route_time_label.set_text("—");
+                    window.show_toast("Could not find a route");
+                    return;
+                };
+
+                // Draw the route geometry
+                let layer_opt = imp.route_layer.borrow().clone();
+                if let Some(layer) = layer_opt {
+                    layer.remove_all();
+                    for c in &route.geometry {
+                        let node = shumate::Coordinate::new_full(c.lat, c.lng);
+                        layer.add_node(&node);
+                    }
+                }
+
+                // Compute totals from steps
+                let total_distance: f64 = route.steps.iter().map(|s| s.distance).sum();
+                let total_duration: f64 = route.steps.iter().map(|s| s.duration).sum();
+
+                imp.preview_total_distance.set(total_distance);
+                imp.preview_total_duration.set(total_duration);
+                Self::update_route_preview_labels(imp);
+
+                // Store for "Start" button
+                *imp.pending_route.borrow_mut() = Some(route);
+                *imp.pending_origin.borrow_mut() = Some(origin);
+
+                // GPS may have arrived while the route was being fetched.
+                let has_gps = imp.current_location.borrow().is_some();
+                imp.route_start_button.set_sensitive(has_gps);
+                imp.route_start_button.set_tooltip_text(if has_gps {
+                    Some("Start Navigation")
+                } else {
+                    Some("GPS required for navigation")
+                });
+            });
         });
     }
 
@@ -912,37 +942,15 @@ impl LociWindow {
     fn start_navigation(&self, origin: (f64, f64), route: ferrostar::models::Route) {
         use ferrostar::navigation_controller::NavigationController;
         use ferrostar::navigation_controller::Navigator;
-        use ferrostar::navigation_controller::models::{
-            NavigationControllerConfig, WaypointAdvanceMode, CourseFiltering,
-        };
-        use ferrostar::navigation_controller::step_advance::conditions::{
-            DistanceEntryAndExitCondition, DistanceToEndOfStepCondition,
-        };
-        use ferrostar::deviation_detection::RouteDeviationTracking;
         use ferrostar::models::{GeographicCoordinate, UserLocation};
-        use std::sync::Arc;
 
-        // Advance only after actually reaching and passing the maneuver, rather
-        // than up to 25 m early. Premature advancement switches the current step
-        // and makes the snapped position jump forward onto the next step's line
-        // (very visible at sharp turns and roundabouts).
-        let step_advance = Arc::new(DistanceEntryAndExitCondition::default());
-        let config = NavigationControllerConfig {
-            waypoint_advance: WaypointAdvanceMode::WaypointWithinRange(50.0),
-            step_advance_condition: step_advance.clone(),
-            arrival_step_advance_condition: Arc::new(DistanceToEndOfStepCondition {
-                distance: 10,
-                minimum_horizontal_accuracy: 50,
-            }),
-            route_deviation_tracking: RouteDeviationTracking::Custom {
-                detector: Arc::new(CurrentStepDeviationDetector { max_acceptable_deviation: 30.0 }),
-            },
-            snapped_location_course_filtering: CourseFiltering::SnapToRoute,
-        };
+        let config = Self::nav_controller_config();
 
         // Store destination for rerouting (last point in route geometry)
         let destination = route.geometry.last().map(|c| (c.lat, c.lng)).unwrap_or(origin);
         let imp = self.imp();
+        imp.navigation_gen.set(imp.navigation_gen.get() + 1);
+        imp.nav_arriving.set(false);
         *imp.nav_destination.borrow_mut() = Some(destination);
         imp.is_rerouting.set(false);
         *imp.last_reroute_at.borrow_mut() = None;
@@ -993,6 +1001,7 @@ impl LociWindow {
         // Start the render timer for smooth dot movement and the follow camera.
         *imp.extrap_fix0.borrow_mut() = None;
         *imp.extrap_fix1.borrow_mut() = None;
+        *imp.last_dot_pos.borrow_mut() = None;
         imp.route_geometry.borrow_mut().clear();
         self.install_render_timer();
         *imp.heading_from.borrow_mut() = None;
@@ -1009,252 +1018,304 @@ impl LociWindow {
             *imp.idle_inhibit.borrow_mut() = Some(cookie);
         }
 
-        // Feed the navigation loop from the single app-wide location stream
-        // started in setup_location, rather than opening a second GeoClue
-        // session just for navigation.
-        let nav_state = imp.nav_state.clone();
-        let (loc_tx, loc_rx) = std::sync::mpsc::channel::<(f64, f64, Option<f64>, Option<f64>)>();
-        let loc_rx = Arc::new(Mutex::new(loc_rx));
-        *imp.nav_fix_tx.borrow_mut() = Some(loc_tx);
+    }
 
-        // Navigation update loop — runs on main thread
-        glib::timeout_add_local(std::time::Duration::from_millis(500), {
-            let window_weak = self.downgrade();
-            let nav_state = nav_state.clone();
-            let loc_rx = loc_rx.clone();
-            let reroute_result = imp.reroute_result.clone();
-            move || {
-                // Drain all pending location fixes (use the latest one)
-                let mut latest: Option<(f64, f64, Option<f64>, Option<f64>)> = None;
-                while let Ok(fix) = loc_rx.lock().unwrap().try_recv() {
-                    latest = Some(fix);
-                }
+    /// Shared Ferrostar controller configuration, used for the initial route and
+    /// every reroute.
+    fn nav_controller_config() -> ferrostar::navigation_controller::models::NavigationControllerConfig {
+        use ferrostar::deviation_detection::RouteDeviationTracking;
+        use ferrostar::navigation_controller::models::{
+            CourseFiltering, NavigationControllerConfig, WaypointAdvanceMode,
+        };
+        use ferrostar::navigation_controller::step_advance::conditions::{
+            DistanceEntryAndExitCondition, DistanceToEndOfStepCondition,
+        };
 
-                let Some((lat, lon, gps_heading, gps_speed)) = latest else {
-                    return glib::ControlFlow::Continue;
-                };
+        // Advance only after actually reaching and passing the maneuver, rather
+        // than up to 25 m early. Premature advancement switches the current step
+        // and makes the snapped position jump forward onto the next step's line
+        // (very visible at sharp turns and roundabouts).
+        NavigationControllerConfig {
+            waypoint_advance: WaypointAdvanceMode::WaypointWithinRange(50.0),
+            step_advance_condition: Arc::new(DistanceEntryAndExitCondition::default()),
+            arrival_step_advance_condition: Arc::new(DistanceToEndOfStepCondition {
+                distance: 10,
+                minimum_horizontal_accuracy: 50,
+            }),
+            route_deviation_tracking: RouteDeviationTracking::Custom {
+                detector: Arc::new(CurrentStepDeviationDetector {
+                    max_acceptable_deviation: 30.0,
+                }),
+            },
+            snapped_location_course_filtering: CourseFiltering::SnapToRoute,
+        }
+    }
 
-                let Some(window) = window_weak.upgrade() else {
-                    return glib::ControlFlow::Break;
-                };
+    /// Process one raw GPS fix while navigating. Called directly from the single
+    /// app-wide location stream, so there is no polling timer to keep alive or
+    /// tear down.
+    fn handle_navigation_fix(
+        &self,
+        lat: f64,
+        lon: f64,
+        gps_heading: Option<f64>,
+        gps_speed: Option<f64>,
+    ) {
+        use ferrostar::deviation_detection::RouteDeviation;
+        use ferrostar::models::{CourseOverGround, GeographicCoordinate, UserLocation};
+        use ferrostar::navigation_controller::models::TripState;
+        use ferrostar::navigation_controller::{NavigationController, Navigator};
 
-                use ferrostar::navigation_controller::Navigator;
-                use ferrostar::models::{CourseOverGround, GeographicCoordinate, UserLocation};
+        let imp = self.imp();
+        if imp.nav_arriving.get() {
+            *imp.current_location.borrow_mut() = Some((lat, lon));
+            return;
+        }
 
-                // Build course_over_ground from GPS heading, or compute from position delta
-                // only when the device has moved enough to produce a meaningful bearing.
-                // Tiny GPS jitter (~1-3m) between fixes produces garbage bearings, so we
-                // require at least MIN_BEARING_DIST metres of movement before using the
-                // computed fallback. If no reliable heading is available, pass None so
-                // Ferrostar snaps position without spinning the map.
-                const MIN_BEARING_DIST: f64 = 10.0; // metres
-                let imp = window.imp();
+        // Build course_over_ground from GPS heading, or compute from position delta
+        // only when the device has moved enough to produce a meaningful bearing.
+        // Tiny GPS jitter (~1-3m) between fixes produces garbage bearings, so we
+        // require at least MIN_BEARING_DIST metres of movement before using the
+        // computed fallback. If no reliable heading is available, pass None so
+        // Ferrostar snaps position without spinning the map.
+        const MIN_BEARING_DIST: f64 = 10.0; // metres
 
-                // Speed for the navigation zoom: prefer the GPS-reported value,
-                // otherwise derive it from the previous fix and its timestamp.
-                let fix_time = std::time::Instant::now();
-                let computed_speed = match (*imp.last_nav_pos.borrow(), imp.last_nav_fix_time.get()) {
-                    (Some((plat, plon)), Some(prev)) => {
-                        let dt = fix_time.duration_since(prev).as_secs_f64();
-                        (dt > 0.2).then(|| haversine(plat, plon, lat, lon) / dt)
+        // Speed for the navigation zoom: prefer the GPS-reported value,
+        // otherwise derive it from the previous fix and its timestamp.
+        let fix_time = std::time::Instant::now();
+        let computed_speed = match (*imp.last_nav_pos.borrow(), imp.last_nav_fix_time.get()) {
+            (Some((plat, plon)), Some(prev)) => {
+                let dt = fix_time.duration_since(prev).as_secs_f64();
+                (dt > 0.2).then(|| haversine(plat, plon, lat, lon) / dt)
+            }
+            _ => None,
+        };
+        imp.last_nav_fix_time.set(Some(fix_time));
+        imp.nav_zoom_target.set(gps_speed.or(computed_speed).map(nav_zoom_for_speed));
+
+        let course = gps_heading
+            .map(|h| {
+                glib::g_debug!("loci", "[nav] heading: GPS {h:.1}°");
+                CourseOverGround::new(h, None)
+            })
+            .or_else(|| {
+                let prev = *imp.last_nav_pos.borrow();
+                prev.and_then(|(prev_lat, prev_lon)| {
+                    let dist = haversine(prev_lat, prev_lon, lat, lon);
+                    if dist >= MIN_BEARING_DIST {
+                        let bearing = compute_bearing(prev_lat, prev_lon, lat, lon);
+                        glib::g_debug!("loci", "[nav] heading: computed {bearing:.1}° ({dist:.0}m delta)");
+                        Some(CourseOverGround::new(bearing, None))
+                    } else {
+                        glib::g_debug!("loci", "[nav] heading: none (delta {dist:.1}m < threshold)");
+                        None
                     }
-                    _ => None,
-                };
-                imp.last_nav_fix_time.set(Some(fix_time));
-                imp.nav_zoom_target.set(gps_speed.or(computed_speed).map(nav_zoom_for_speed));
+                })
+            });
 
-                let course = gps_heading
-                    .map(|h| {
-                        glib::g_debug!("loci", "[nav] heading: GPS {h:.1}°");
-                        CourseOverGround::new(h, None)
-                    })
-                    .or_else(|| {
-                        let prev = imp.last_nav_pos.borrow().clone();
-                        prev.and_then(|(prev_lat, prev_lon)| {
-                            let dist = haversine(prev_lat, prev_lon, lat, lon);
-                            if dist >= MIN_BEARING_DIST {
-                                let bearing = compute_bearing(prev_lat, prev_lon, lat, lon);
-                                glib::g_debug!("loci", "[nav] heading: computed {bearing:.1}° ({dist:.0}m delta)");
-                                Some(CourseOverGround::new(bearing, None))
-                            } else {
-                                glib::g_debug!("loci", "[nav] heading: none (delta {dist:.1}m < threshold)");
-                                None
-                            }
-                        })
-                    });
+        let user_location = UserLocation {
+            coordinates: GeographicCoordinate { lat, lng: lon },
+            horizontal_accuracy: 10.0,
+            course_over_ground: course,
+            timestamp: std::time::SystemTime::now(),
+            speed: None,
+        };
 
-                let user_location = UserLocation {
+        // If a reroute just completed, swap in the new controller and reset state.
+        {
+            let mut slot = imp.reroute_result.lock().unwrap();
+            if let Some(new_route) = slot.take() {
+                drop(slot);
+                let new_controller = Arc::new(NavigationController::new(
+                    new_route.clone(),
+                    Self::nav_controller_config(),
+                ));
+                let first_state = new_controller.get_initial_state(UserLocation {
                     coordinates: GeographicCoordinate { lat, lng: lon },
                     horizontal_accuracy: 10.0,
                     course_over_ground: course,
                     timestamp: std::time::SystemTime::now(),
                     speed: None,
-                };
-
-                // If a reroute just completed, swap in the new controller and reset state.
-                {
-                    let mut slot = reroute_result.lock().unwrap();
-                    if let Some(new_route) = slot.take() {
-                        drop(slot);
-                        let step_advance = Arc::new(DistanceEntryAndExitCondition::default());
-                        let new_config = NavigationControllerConfig {
-                            waypoint_advance: WaypointAdvanceMode::WaypointWithinRange(50.0),
-                            step_advance_condition: step_advance.clone(),
-                            arrival_step_advance_condition: Arc::new(DistanceToEndOfStepCondition {
-                                distance: 10,
-                                minimum_horizontal_accuracy: 50,
-                            }),
-                            route_deviation_tracking: RouteDeviationTracking::Custom {
-                                detector: Arc::new(CurrentStepDeviationDetector { max_acceptable_deviation: 30.0 }),
-                            },
-                            snapped_location_course_filtering: CourseFiltering::SnapToRoute,
-                        };
-                        let new_controller = Arc::new(NavigationController::new(new_route.clone(), new_config));
-                        let first_state = new_controller.get_initial_state(UserLocation {
-                            coordinates: GeographicCoordinate { lat, lng: lon },
-                            horizontal_accuracy: 10.0,
-                            course_over_ground: course,
-                            timestamp: std::time::SystemTime::now(),
-                            speed: None,
-                        });
-                        // Update route polyline on map
-                        if let Some(layer) = imp.route_layer.borrow().clone() {
-                            layer.remove_all();
-                            for c in &new_route.geometry {
-                                layer.add_node(&shumate::Coordinate::new_full(c.lat, c.lng));
-                            }
-                        }
-                        *imp.nav_controller.borrow_mut() = Some(new_controller);
-                        *nav_state.lock().unwrap() = Some(first_state.clone());
-                        imp.is_rerouting.set(false);
-                        Self::update_nav_banner(imp, &first_state);
-                        return glib::ControlFlow::Continue;
+                });
+                if let Some(layer) = imp.route_layer.borrow().clone() {
+                    layer.remove_all();
+                    for c in &new_route.geometry {
+                        layer.add_node(&shumate::Coordinate::new_full(c.lat, c.lng));
                     }
                 }
-
-                // Read current controller (may have been swapped by reroute)
-                let controller = imp.nav_controller.borrow().clone();
-                let Some(controller) = controller else {
-                    return glib::ControlFlow::Break;
-                };
-
-                // Update navigation state
-                let new_state = {
-                    let mut state_lock = nav_state.lock().unwrap();
-                    let old_state = state_lock.take().unwrap();
-                    let updated = controller.update_user_location(user_location, old_state);
-                    *state_lock = Some(updated.clone());
-                    updated
-                };
-
-                // Update location state
+                *imp.nav_controller.borrow_mut() = Some(new_controller);
+                *imp.nav_state.lock().unwrap() = Some(first_state.clone());
+                imp.is_rerouting.set(false);
+                Self::update_nav_banner(imp, &first_state);
                 *imp.current_location.borrow_mut() = Some((lat, lon));
                 *imp.last_nav_pos.borrow_mut() = Some((lat, lon));
+                return;
+            }
+        }
 
-                // Animate the dot to the snapped position only when on-route.
-                // When off-route, Ferrostar still snaps to the nearest point on the old
-                // route line, so the dot would hang there instead of following the user.
-                use ferrostar::navigation_controller::models::TripState;
-                use ferrostar::deviation_detection::RouteDeviation;
-                let (dot_pos, route_heading) = if let TripState::Navigating { snapped_user_location, deviation, remaining_steps, .. } = new_state.trip_state() {
-                    match deviation {
-                        RouteDeviation::NoDeviation => {
-                            let pos = (snapped_user_location.coordinates.lat, snapped_user_location.coordinates.lng);
-                            // CourseFiltering::SnapToRoute gives us the route-tangent heading
-                            // directly from Ferrostar — perfectly smooth, no GPS noise.
-                            let heading = snapped_user_location.course_over_ground.map(|c| c.degrees as f64);
-                            // Cache the remaining route so the render timer can move
-                            // the dot along the road rather than cutting corners.
-                            let mut geometry: Vec<(f64, f64)> = Vec::new();
-                            for step in &remaining_steps {
-                                for c in &step.geometry {
-                                    let point = (c.lat, c.lng);
-                                    if geometry.last() != Some(&point) {
-                                        geometry.push(point);
-                                    }
-                                }
+        // Read current controller (may have been swapped by reroute)
+        let Some(controller) = imp.nav_controller.borrow().clone() else {
+            return;
+        };
+
+        // Update navigation state
+        let new_state = {
+            let mut state_lock = imp.nav_state.lock().unwrap();
+            let Some(old_state) = state_lock.take() else {
+                return;
+            };
+            let updated = controller.update_user_location(user_location, old_state);
+            *state_lock = Some(updated.clone());
+            updated
+        };
+
+        // Update location state
+        *imp.current_location.borrow_mut() = Some((lat, lon));
+        *imp.last_nav_pos.borrow_mut() = Some((lat, lon));
+
+        // Animate the dot to the snapped position only when on-route.
+        // When off-route, Ferrostar still snaps to the nearest point on the old
+        // route line, so the dot would hang there instead of following the user.
+        let (dot_pos, route_heading) = if let TripState::Navigating {
+            snapped_user_location,
+            deviation,
+            remaining_steps,
+            ..
+        } = new_state.trip_state()
+        {
+            match deviation {
+                RouteDeviation::NoDeviation => {
+                    let pos = (
+                        snapped_user_location.coordinates.lat,
+                        snapped_user_location.coordinates.lng,
+                    );
+                    // CourseFiltering::SnapToRoute gives us the route-tangent heading
+                    // directly from Ferrostar — perfectly smooth, no GPS noise.
+                    let heading = snapped_user_location
+                        .course_over_ground
+                        .map(|c| c.degrees as f64);
+                    // Cache the remaining route so the render timer can move
+                    // the dot along the road rather than cutting corners.
+                    let mut geometry: Vec<(f64, f64)> = Vec::new();
+                    for step in &remaining_steps {
+                        for c in &step.geometry {
+                            let point = (c.lat, c.lng);
+                            if geometry.last() != Some(&point) {
+                                geometry.push(point);
                             }
-                            *imp.route_geometry.borrow_mut() = geometry;
-                            (pos, heading)
-                        }
-                        RouteDeviation::Deviation { .. } => {
-                            imp.route_geometry.borrow_mut().clear();
-                            ((lat, lon), None)
                         }
                     }
-                } else {
+                    *imp.route_geometry.borrow_mut() = geometry;
+                    (pos, heading)
+                }
+                RouteDeviation::Deviation { .. } => {
                     imp.route_geometry.borrow_mut().clear();
                     ((lat, lon), None)
-                };
-                push_extrap_fix(&imp, dot_pos.0, dot_pos.1);
-
-                // Direction of travel from raw positions. Off route there is no
-                // route tangent, and the platform heading (compass/COG) can be
-                // missing or unreliable, so this is the dependable source.
-                let travel_heading = update_travel_heading(&imp, lat, lon);
-
-                // Map rotation heading.
-                // On-route: route tangent from Ferrostar (zero noise, follows roads).
-                // Off-route: travel bearing from recent positions, then platform heading.
-                let map_heading = route_heading.or(travel_heading).or(gps_heading);
-                if let Some(heading) = map_heading {
-                    let diff = imp.heading_to.borrow().map(|cur| {
-                        let d = (heading - cur).abs();
-                        if d > 180.0 { 360.0 - d } else { d }
-                    }).unwrap_or(360.0);
-                    // 5° dead-zone: suppress GPS jitter without hiding real turns
-                    if diff >= 5.0 {
-                        set_heading_target(&imp, heading);
-                    }
                 }
-
-                // Update banner from trip state
-                if matches!(new_state.trip_state(), TripState::Complete { .. }) {
-                    imp.nav_instruction_label.set_text("You have arrived!");
-                    imp.nav_distance_label.set_text("");
-                    imp.nav_maneuver_icon.set_icon_name(Some("flag-filled-symbolic"));
-                    glib::timeout_add_local_once(std::time::Duration::from_secs(3), {
-                        let window_weak = window.downgrade();
-                        move || {
-                            if let Some(w) = window_weak.upgrade() {
-                                w.stop_navigation();
-                            }
-                        }
-                    });
-                    return glib::ControlFlow::Break;
-                }
-                Self::update_nav_banner(imp, &new_state);
-
-                // Trigger reroute when off-route (10 s cooldown, one request at a time)
-                if let TripState::Navigating { deviation: RouteDeviation::Deviation { .. }, .. } = new_state.trip_state() {
-                    let now = std::time::Instant::now();
-                    let can_reroute = !imp.is_rerouting.get() && {
-                        let last = imp.last_reroute_at.borrow();
-                        last.map_or(true, |t| now.duration_since(t).as_secs() >= 10)
-                    };
-                    if can_reroute {
-                        *imp.last_reroute_at.borrow_mut() = Some(now);
-                        imp.is_rerouting.set(true);
-                        imp.nav_instruction_label.set_text("Rerouting…");
-                        imp.nav_distance_label.set_text("");
-                        if let Some(dest) = *imp.nav_destination.borrow() {
-                            let rr = reroute_result.clone();
-                            let from = (lat, lon);
-                            let profile = imp.current_profile.borrow().clone();
-                            let map_profile = *imp.map_profile.borrow();
-                            std::thread::spawn(move || {
-                                match crate::sources::route(map_profile, from, dest, &profile) {
-                                    Some(route) => { *rr.lock().unwrap() = Some(route); }
-                                    None => glib::g_warning!("loci", "[nav] reroute request failed"),
-                                }
-                            });
-                        }
-                    }
-                }
-
-                glib::ControlFlow::Continue
             }
-        });
+        } else {
+            imp.route_geometry.borrow_mut().clear();
+            ((lat, lon), None)
+        };
+        push_extrap_fix(imp, dot_pos.0, dot_pos.1);
+
+        // Direction of travel from raw positions. Off route there is no
+        // route tangent, and the platform heading (compass/COG) can be
+        // missing or unreliable, so this is the dependable source.
+        let travel_heading = update_travel_heading(imp, lat, lon);
+
+        // Map rotation heading.
+        // On-route: route tangent from Ferrostar (zero noise, follows roads).
+        // Off-route: travel bearing from recent positions, then platform heading.
+        let map_heading = route_heading.or(travel_heading).or(gps_heading);
+        if let Some(heading) = map_heading {
+            let diff = imp
+                .heading_to
+                .borrow()
+                .map(|cur| {
+                    let d = (heading - cur).abs();
+                    if d > 180.0 { 360.0 - d } else { d }
+                })
+                .unwrap_or(360.0);
+            // 5° dead-zone: suppress GPS jitter without hiding real turns
+            if diff >= 5.0 {
+                set_heading_target(imp, heading);
+            }
+        }
+
+        // Update banner from trip state
+        if matches!(new_state.trip_state(), TripState::Complete { .. }) {
+            imp.nav_arriving.set(true);
+            imp.nav_instruction_label.set_text("You have arrived!");
+            imp.nav_distance_label.set_text("");
+            imp.nav_maneuver_icon
+                .set_icon_name(Some("flag-filled-symbolic"));
+            let nav_gen = imp.navigation_gen.get();
+            glib::timeout_add_local_once(std::time::Duration::from_secs(3), {
+                let window_weak = self.downgrade();
+                move || {
+                    if let Some(w) = window_weak.upgrade() {
+                        // Only stop if the same navigation session is still active.
+                        if w.imp().navigation_gen.get() == nav_gen
+                            && w.imp().nav_controller.borrow().is_some()
+                        {
+                            w.stop_navigation();
+                        }
+                    }
+                }
+            });
+            return;
+        }
+        Self::update_nav_banner(imp, &new_state);
+
+        // Trigger reroute when off-route (10 s cooldown, one request at a time)
+        if let TripState::Navigating {
+            deviation: RouteDeviation::Deviation { .. },
+            ..
+        } = new_state.trip_state()
+        {
+            let now = std::time::Instant::now();
+            let can_reroute = !imp.is_rerouting.get() && {
+                let last = imp.last_reroute_at.borrow();
+                last.map_or(true, |t| now.duration_since(t).as_secs() >= 10)
+            };
+            if can_reroute {
+                *imp.last_reroute_at.borrow_mut() = Some(now);
+                imp.is_rerouting.set(true);
+                imp.nav_instruction_label.set_text("Rerouting…");
+                imp.nav_distance_label.set_text("");
+                if let Some(dest) = *imp.nav_destination.borrow() {
+                    let from = (lat, lon);
+                    let profile = imp.current_profile.borrow().clone();
+                    let map_profile = *imp.map_profile.borrow();
+                    let window_weak = glib::SendWeakRef::from(self.downgrade());
+                    let nav_gen = imp.navigation_gen.get();
+                    std::thread::spawn(move || {
+                        let route = crate::sources::route(map_profile, from, dest, &profile);
+                        if route.is_none() {
+                            glib::g_warning!("loci", "[nav] reroute request failed");
+                        }
+                        glib::MainContext::default().invoke(move || {
+                            let Some(w) = window_weak.into_weak_ref().upgrade() else {
+                                return;
+                            };
+                            let imp = w.imp();
+                            // Ignore results from a previous navigation session.
+                            if imp.navigation_gen.get() != nav_gen {
+                                return;
+                            }
+                            if let Some(route) = route {
+                                *imp.reroute_result.lock().unwrap() = Some(route);
+                            } else {
+                                // Clear the in-flight flag so a later fix can retry
+                                // instead of being stuck in "Rerouting…" forever.
+                                imp.is_rerouting.set(false);
+                            }
+                        });
+                    });
+                }
+            }
+        }
     }
 
     fn setup_navigation(&self) {
@@ -1322,6 +1383,9 @@ impl LociWindow {
                 let Some(window) = window_weak.upgrade() else { return };
                 let imp = window.imp();
                 imp.route_preview_revealer.set_reveal_child(false);
+                // Invalidate any in-flight route request so it cannot repopulate
+                // the preview after the user cancelled it.
+                imp.route_request_gen.set(imp.route_request_gen.get() + 1);
                 *imp.pending_route.borrow_mut() = None;
                 *imp.pending_origin.borrow_mut() = None;
                 *imp.preview_destination.borrow_mut() = None;
@@ -1337,6 +1401,8 @@ impl LociWindow {
 
     fn stop_navigation(&self) {
         let imp = self.imp();
+        imp.navigation_gen.set(imp.navigation_gen.get() + 1);
+        imp.nav_arriving.set(false);
         imp.nav_banner_revealer.set_reveal_child(false);
         imp.nav_remaining_distance_label.set_text("");
         imp.nav_remaining_time_label.set_text("");
@@ -1359,8 +1425,8 @@ impl LociWindow {
         imp.is_rerouting.set(false);
         *imp.reroute_result.lock().unwrap() = None;
         self.remove_render_timer();
-        *imp.nav_fix_tx.borrow_mut() = None;
         imp.route_geometry.borrow_mut().clear();
+        *imp.last_dot_pos.borrow_mut() = None;
         // Release screen idle inhibit
         if let Some(cookie) = imp.idle_inhibit.borrow_mut().take() {
             if let Some(app) = self.application() {
@@ -1420,21 +1486,29 @@ impl LociWindow {
     fn setup_location(&self) {
         let imp = self.imp();
 
-        let (tx, rx) = std::sync::mpsc::channel::<(f64, f64, Option<f64>, Option<f64>)>();
-        let rx = Arc::new(Mutex::new(rx));
+        let (tx, mut rx) =
+            tokio::sync::mpsc::unbounded_channel::<(f64, f64, Option<f64>, Option<f64>)>();
 
         // Start streaming location continuously in the background.
         // This keeps the GeoClue session alive so GPS can improve over time.
-        {
-            let tx = tx.clone();
-            std::thread::spawn(move || {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .expect("tokio runtime");
-                rt.block_on(crate::location::stream_location(tx));
-            });
-        }
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("tokio runtime");
+            rt.block_on(crate::location::stream_location(tx));
+        });
+
+        // Consume fixes as they arrive; no polling timer is needed.
+        let window_weak = self.downgrade();
+        glib::spawn_future_local(async move {
+            while let Some((lat, lon, heading, speed)) = rx.recv().await {
+                let Some(window) = window_weak.upgrade() else {
+                    break;
+                };
+                window.on_location_fix(lat, lon, heading, speed);
+            }
+        });
 
         // Location button: just re-centres the map on the latest known fix.
         // No longer starts a new session — the stream is already running.
@@ -1463,66 +1537,61 @@ impl LociWindow {
             }
         });
 
-        // Poll for location fixes on the main loop and update the blue dot.
-        // Only pan the map on the very first fix; after that the button does it.
-        let first_fix_received = std::cell::Cell::new(false);
-        glib::timeout_add_local(std::time::Duration::from_millis(500), {
-            let window_weak = self.downgrade();
-            move || {
-                // Drain to latest fix only
-                let mut latest = None;
-                while let Ok(fix) = rx.lock().unwrap().try_recv() {
-                    latest = Some(fix);
-                }
-                let Some((lat, lon, heading, speed)) = latest else {
-                    return glib::ControlFlow::Continue;
-                };
-                let Some(window) = window_weak.upgrade() else {
-                    return glib::ControlFlow::Break;
-                };
-                let imp = window.imp();
-
-                // Store fix so routing and location button can use it
-                *imp.current_location.borrow_mut() = Some((lat, lon));
-
-                // Fan the fix out to the navigation loop, if it is running, from
-                // this single stream rather than opening another GeoClue session.
-                if let Some(tx) = imp.nav_fix_tx.borrow().as_ref() {
-                    let _ = tx.send((lat, lon, heading, speed));
-                }
-
-                // Pan to first fix automatically; subsequent pans only on button press
-                if !first_fix_received.get() {
-                    first_fix_received.set(true);
-                    if let Some(viewport) = imp.map.viewport() {
-                        viewport.set_zoom_level(15.0);
-                        viewport.set_location(lat, lon);
-                    }
-                }
-
-                // When not navigating the render timer is not running, so place
-                // the dot straight from the fix; during navigation the timer
-                // extrapolates it instead.
-                if imp.nav_controller.borrow().is_none() {
-                    if let Some(marker) = imp.location_marker.borrow().as_ref() {
-                        marker.set_location(lat, lon);
-                    }
-                }
-                glib::ControlFlow::Continue
-            }
-        });
-
     }
 
-    /// Installs the 60 fps navigation render timer. It extrapolates the dot
+    /// Handle one location fix from the single app-wide stream.
+    fn on_location_fix(
+        &self,
+        lat: f64,
+        lon: f64,
+        heading: Option<f64>,
+        speed: Option<f64>,
+    ) {
+        let imp = self.imp();
+
+        // Store fix so routing and the location button can use it
+        *imp.current_location.borrow_mut() = Some((lat, lon));
+
+        // Pan to the first fix automatically; subsequent pans only on button press
+        if !imp.first_fix_received.get() {
+            imp.first_fix_received.set(true);
+            if let Some(viewport) = imp.map.viewport() {
+                viewport.set_zoom_level(15.0);
+                viewport.set_location(lat, lon);
+            }
+        }
+
+        // A route preview may have been opened before the first fix arrived;
+        // enable Start as soon as both GPS and a route are available.
+        if imp.route_preview_revealer.reveals_child()
+            && imp.pending_route.borrow().is_some()
+            && !imp.route_start_button.is_sensitive()
+        {
+            imp.route_start_button.set_sensitive(true);
+            imp.route_start_button
+                .set_tooltip_text(Some("Start Navigation"));
+        }
+
+        if imp.nav_controller.borrow().is_some() {
+            self.handle_navigation_fix(lat, lon, heading, speed);
+        } else if let Some(marker) = imp.location_marker.borrow().as_ref() {
+            // When not navigating the render timer is not running, so place
+            // the dot straight from the fix.
+            marker.set_location(lat, lon);
+        }
+    }
+
+    /// Installs the navigation render timer. It extrapolates the dot
     /// between GPS fixes and drives the follow camera; it only runs while
-    /// navigating, so an idle app does not wake 60 times a second.
+    /// navigating, so an idle app does not wake it at all.
     fn install_render_timer(&self) {
         let imp = self.imp();
         if imp.render_timer.borrow().is_some() {
             return;
         }
-        let id = glib::timeout_add_local(std::time::Duration::from_millis(16), {
+        // 30 fps is smooth enough for the dot/camera and substantially lighter
+        // on phone CPUs/GPUs than a 60 fps timer.
+        let id = glib::timeout_add_local(std::time::Duration::from_millis(33), {
             let window_weak = self.downgrade();
             move || {
                 let Some(window) = window_weak.upgrade() else {
@@ -1576,8 +1645,18 @@ impl LociWindow {
                 };
                 let (lat, lon) = pos;
 
-                if let Some(marker) = imp.location_marker.borrow().as_ref() {
-                    marker.set_location(lat, lon);
+                // Only touch the marker when the dot moved enough to matter.
+                // When stationary the extrapolated position is unchanged and
+                // setting it every frame forces needless map redraws.
+                let dot_moved = imp
+                    .last_dot_pos
+                    .borrow()
+                    .map_or(true, |(dlat, dlon)| haversine(dlat, dlon, lat, lon) > 0.05);
+                if dot_moved {
+                    if let Some(marker) = imp.location_marker.borrow().as_ref() {
+                        marker.set_location(lat, lon);
+                    }
+                    *imp.last_dot_pos.borrow_mut() = Some((lat, lon));
                 }
 
                 // During navigation, keep the camera on the user unless they have
@@ -1596,16 +1675,24 @@ impl LociWindow {
                         }
 
                         if imp.following.get() {
-                            viewport.set_location(lat, lon);
-                            imp.last_set_location.set(Some((lat, lon)));
+                            let camera_moved = imp.last_set_location.get().map_or(true, |(llat, llon)| {
+                                haversine(llat, llon, lat, lon) > 0.05
+                            });
+                            if camera_moved {
+                                viewport.set_location(lat, lon);
+                                imp.last_set_location.set(Some((lat, lon)));
+                            }
 
-                            // Ease the zoom towards the speed-derived target.
+                            // Ease the zoom towards the speed-derived target,
+                            // stopping once we have converged.
                             if let Some(target) = imp.nav_zoom_target.get() {
                                 let current = viewport.zoom_level();
                                 let next = current + (target - current) * 0.12;
-                                viewport.set_zoom_level(next);
-                                imp.last_set_zoom.set(Some(next));
-                            } else {
+                                if (next - current).abs() > 0.0005 {
+                                    viewport.set_zoom_level(next);
+                                    imp.last_set_zoom.set(Some(next));
+                                }
+                            } else if imp.last_set_zoom.get() != Some(viewport.zoom_level()) {
                                 imp.last_set_zoom.set(Some(viewport.zoom_level()));
                             }
 
@@ -1623,6 +1710,11 @@ impl LociWindow {
                                 if delta < -180.0 { delta += 360.0; }
                                 let heading = ((hf + delta * ht_val) + 360.0) % 360.0;
                                 viewport.set_rotation(-heading.to_radians());
+                                if t_linear >= 1.0 {
+                                    // Animation finished; stop updating rotation
+                                    // until a new heading target is set.
+                                    *imp.heading_anim_start.borrow_mut() = None;
+                                }
                             }
                         }
                     }
@@ -1683,13 +1775,15 @@ fn advance_along_polyline(polyline: &[(f64, f64)], from: (f64, f64), distance: f
     let to_xy = |p: (f64, f64)| ((p.1 - lon0) * m_per_deg_lon, (p.0 - lat0) * m_per_deg_lat);
     let to_ll = |x: f64, y: f64| (lat0 + y / m_per_deg_lat, lon0 + x / m_per_deg_lon);
 
-    let pts: Vec<(f64, f64)> = polyline.iter().map(|&p| to_xy(p)).collect();
-
+    // Project inline in the local plane instead of allocating a converted copy
+    // of the whole route on every animation frame.
     // Nearest segment to `from`, which is the origin in this local plane.
     let mut best: Option<(f64, usize, f64)> = None;
-    for i in 0..pts.len() - 1 {
-        let (ax, ay) = pts[i];
-        let (bx, by) = pts[i + 1];
+    let mut prev = to_xy(polyline[0]);
+    for i in 0..polyline.len() - 1 {
+        let next = to_xy(polyline[i + 1]);
+        let (ax, ay) = prev;
+        let (bx, by) = next;
         let (dx, dy) = (bx - ax, by - ay);
         let len2 = dx * dx + dy * dy;
         let t = if len2 > 0.0 {
@@ -1703,23 +1797,24 @@ fn advance_along_polyline(polyline: &[(f64, f64)], from: (f64, f64), distance: f
         if best.map_or(true, |(bd, _, _)| dist2 < bd) {
             best = Some((dist2, i, t));
         }
+        prev = next;
     }
     let (_, seg, t) = best.unwrap();
 
     let seg_len = {
-        let (ax, ay) = pts[seg];
-        let (bx, by) = pts[seg + 1];
-        (bx - ax).hypot(by - ay)
+        let a = to_xy(polyline[seg]);
+        let b = to_xy(polyline[seg + 1]);
+        (b.0 - a.0).hypot(b.1 - a.1)
     };
 
     // Walk forward from the projected point by `distance`.
     let mut remaining = distance + t * seg_len;
     let mut i = seg;
-    while i < pts.len() - 1 {
-        let (ax, ay) = pts[i];
-        let (bx, by) = pts[i + 1];
+    while i < polyline.len() - 1 {
+        let (ax, ay) = to_xy(polyline[i]);
+        let (bx, by) = to_xy(polyline[i + 1]);
         let len = (bx - ax).hypot(by - ay);
-        if remaining <= len || i == pts.len() - 2 {
+        if remaining <= len || i == polyline.len() - 2 {
             let frac = if len > 0.0 { (remaining / len).clamp(0.0, 1.0) } else { 0.0 };
             return to_ll(ax + (bx - ax) * frac, ay + (by - ay) * frac);
         }
@@ -1779,7 +1874,6 @@ impl ConnectActivate for gtk::Entry {
 }
 
 fn attach_geocoding_popover<E, F, P>(
-    window: &LociWindow,
     entry: &E,
     suppress: std::rc::Rc<std::cell::Cell<bool>>,
     next_focus: Option<gtk::Widget>,
@@ -1879,18 +1973,34 @@ where
     let suppress_popup: std::rc::Rc<std::cell::Cell<bool>> =
         std::rc::Rc::new(std::cell::Cell::new(false));
 
-    let (tx, rx) = std::sync::mpsc::channel::<Vec<PhotonFeature>>();
-    let rx = Arc::new(Mutex::new(rx));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(u64, Vec<PhotonFeature>)>();
 
     // search_gen is declared early so the focus controller can increment it
     // on leave (cancelling any pending debounce timer).
     let search_gen: std::rc::Rc<std::cell::Cell<u64>> =
         std::rc::Rc::new(std::cell::Cell::new(0));
 
-    // Track enter/leave explicitly.  On leave: dismiss popover AND increment
-    // search_gen so any still-running debounce timer is cancelled – this
-    // ensures results from a previous typing session never re-open the
-    // popover when focus returns.
+    // Results are delivered asynchronously on the main loop; each one carries
+    // the generation of the query that produced it so stale responses are
+    // simply dropped. No polling timer is needed.
+    {
+        let render = render.clone();
+        let suppress_popup = suppress_popup.clone();
+        let entry_focused = entry_focused.clone();
+        let search_gen = search_gen.clone();
+        glib::spawn_future_local(async move {
+            while let Some((gen, results)) = rx.recv().await {
+                if gen != search_gen.get() || suppress_popup.get() || !entry_focused.get() {
+                    continue;
+                }
+                render(results);
+            }
+        });
+    }
+
+    // Track enter/leave explicitly.  On leave, dismiss the popover and bump
+    // search_gen so both pending debounce timers and in-flight network
+    // results from this session are discarded.
     {
         let focus_ctrl = gtk::EventControllerFocus::new();
         focus_ctrl.connect_enter({
@@ -1898,8 +2008,10 @@ where
             let entry = entry.clone();
             let render = render.clone();
             let sp = suppress_popup.clone();
+            let sg = search_gen.clone();
             move |_| {
                 ef.set(true);
+                sg.set(sg.get() + 1);
                 // With an empty field, offer the recently used places.
                 if entry.text().is_empty() {
                     sp.set(false);
@@ -1930,13 +2042,17 @@ where
         let tx = tx.clone();
         let entry = entry.clone();
         let get_profile = get_profile.clone();
+        let search_gen = search_gen.clone();
         move || {
             let query = entry.text().to_string();
             if query.is_empty() { return; }
+            let gen = search_gen.get() + 1;
+            search_gen.set(gen);
             let tx = tx.clone();
             let (profile, near) = get_profile();
             std::thread::spawn(move || {
-                let _ = tx.send(crate::sources::search(profile, &query, near));
+                let results = crate::sources::search(profile, &query, near);
+                let _ = tx.send((gen, results));
             });
         }
     });
@@ -1960,11 +2076,13 @@ where
             suppress_popup.set(false);
             let query = entry.text().to_string();
             if query.is_empty() {
-                // Empty field → offer recent places again.
+                // Cancel any in-flight query and offer recent places again.
+                search_gen.set(search_gen.get() + 1);
                 render(crate::history::load());
                 return;
             }
             if query.len() < 3 {
+                search_gen.set(search_gen.get() + 1);
                 popover.popdown();
                 return;
             }
@@ -1978,27 +2096,10 @@ where
                 let tx = tx.clone();
                 let (profile, near) = get_profile();
                 std::thread::spawn(move || {
-                    let _ = tx.send(crate::sources::search(profile, &query, near));
+                    let results = crate::sources::search(profile, &query, near);
+                    let _ = tx.send((gen, results));
                 });
             });
-        }
-    });
-
-    // Poll loop: fill popover when results arrive
-    glib::timeout_add_local(std::time::Duration::from_millis(100), {
-        let render = render.clone();
-        let suppress_popup = suppress_popup.clone();
-        let entry_focused = entry_focused.clone();
-        move || {
-            if let Ok(results) = rx.lock().unwrap().try_recv() {
-                // Only show if the entry currently has focus and no result
-                // was recently selected.
-                if suppress_popup.get() || !entry_focused.get() {
-                    return glib::ControlFlow::Continue;
-                }
-                render(results);
-            }
-            glib::ControlFlow::Continue
         }
     });
 
@@ -2008,12 +2109,14 @@ where
         let suppress_popup = suppress_popup.clone();
         let results_store = results_store.clone();
         let entry = entry.clone();
+        let search_gen = search_gen.clone();
         move |_, row| {
             let results = results_store.borrow();
             if let Some(feat) = results.get(row.index() as usize) {
                 let feat = feat.clone();
                 drop(results);
                 suppress_popup.set(true); // block any in-flight search from re-opening
+                search_gen.set(search_gen.get() + 1);
                 popover.popdown();
                 crate::history::record(&feat);
                 on_select(feat);
@@ -2031,9 +2134,6 @@ where
             }
         }
     });
-
-    // Keep the popover alive by attaching it to the window
-    let _ = window;
 }
 
 /// Push a new GPS fix into the two-slot linear-extrapolation buffer.
@@ -2079,4 +2179,32 @@ fn set_heading_target(imp: &imp::LociWindow, heading: f64) {
     *imp.heading_from.borrow_mut()       = Some(current);
     *imp.heading_to.borrow_mut()         = Some(heading);
     *imp.heading_anim_start.borrow_mut() = Some(std::time::Instant::now());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn advance_along_straight_polyline() {
+        let line = [(0.0, 0.0), (0.001, 0.0)];
+        let (lat, lon) = advance_along_polyline(&line, (0.0, 0.0), 50.0);
+        assert!((lat - 50.0 / 111_320.0).abs() < 1e-6);
+        assert!(lon.abs() < 1e-9);
+    }
+
+    #[test]
+    fn advance_follows_corner_not_chord() {
+        let line = [(0.0, 0.0), (0.001, 0.0), (0.001, 0.001)];
+        let (lat, lon) = advance_along_polyline(&line, (0.001, 0.0), 100.0);
+        assert!((lat - 0.001).abs() < 1e-6);
+        assert!(lon > 0.0008);
+    }
+
+    #[test]
+    fn zoom_decreases_with_speed_and_stays_bounded() {
+        assert_eq!(nav_zoom_for_speed(0.0), 17.0);
+        assert!(nav_zoom_for_speed(10.0) < 17.0);
+        assert_eq!(nav_zoom_for_speed(100.0), 15.0);
+    }
 }

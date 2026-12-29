@@ -43,12 +43,12 @@ async fn open_location_stream() -> ashpd::Result<(LocationProxy, impl futures_ut
 }
 
 /// Stream continuous location updates via the XDG Location portal.
-/// Sends each fix as `(lat, lon, Option<heading_deg>)` over `tx` until the
-/// receiver is dropped.  Heading is clockwise degrees from north (0 = north,
-/// 90 = east) or `None` when the portal reports it as unavailable.
-/// Async — run inside a tokio runtime.
+/// Sends each fix as `(lat, lon, Option<heading_deg>, Option<speed>)` over
+/// `tx` until the receiver is dropped.  Heading is clockwise degrees from
+/// north (0 = north, 90 = east) or `None` when the portal reports it as
+/// unavailable.  Async — run inside a tokio runtime.
 pub async fn stream_location(
-    tx: std::sync::mpsc::Sender<(f64, f64, Option<f64>, Option<f64>)>,
+    tx: tokio::sync::mpsc::UnboundedSender<(f64, f64, Option<f64>, Option<f64>)>,
 ) {
     match open_location_stream().await {
         Err(e) => glib::g_warning!("loci", "[location] portal error: {e}"),
