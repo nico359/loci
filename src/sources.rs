@@ -71,19 +71,39 @@ pub const ONLINE_GLYPH_URL: &str =
 pub const ONLINE_TILE_FALLBACK: &str =
     "https://tileserver.gnome.org/data/v3/{z}/{x}/{y}.pbf";
 
+/// Travel profile used when computing a route.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TravelMode {
+    #[default]
+    Car,
+    Bike,
+    Foot,
+}
+
+impl TravelMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Car => "car",
+            Self::Bike => "bike",
+            Self::Foot => "foot",
+        }
+    }
+}
+
 /// Compute a route with the selected backend.
 /// Blocking — call from a background thread.
 pub fn route(
     profile: MapProfile,
     origin: (f64, f64),
     destination: (f64, f64),
-    travel_mode: &str,
+    travel_mode: TravelMode,
 ) -> Option<Route> {
+    let mode = travel_mode.as_str();
     match profile {
         MapProfile::Online => {
-            routing::get_route(origin, destination, routing::DEFAULT_OSRM_BASE_URL, travel_mode)
+            routing::get_route(origin, destination, routing::DEFAULT_OSRM_BASE_URL, mode)
         }
-        MapProfile::Offline => routing::get_route_valhalla(origin, destination, travel_mode),
+        MapProfile::Offline => routing::get_route_valhalla(origin, destination, mode),
     }
 }
 
