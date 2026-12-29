@@ -141,6 +141,9 @@ impl LociWindow {
             *imp.idle_inhibit.borrow_mut() = Some(cookie);
         }
 
+        // Navigation always needs location updates, even if the window is not
+        // focused on screen.
+        self.update_location_streaming();
     }
 
     /// Shared Ferrostar controller configuration, used for the initial route and
@@ -564,6 +567,10 @@ impl LociWindow {
         let layer_opt = imp.route_layer.borrow().clone();
         if let Some(layer) = layer_opt { layer.remove_all(); }
         if let Some(layer) = imp.marker_layer.borrow().as_ref() { layer.remove_all(); }
+
+        // Navigation is over; pause the GPS stream again if the window is in
+        // the background.
+        self.update_location_streaming();
     }
 
     /// Update the nav banner labels/icon from a NavState.

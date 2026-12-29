@@ -22,17 +22,21 @@ impl LociWindow {
     pub(super) fn setup_location(&self) {
         let imp = self.imp();
 
-        let (tx, mut rx) =
-            tokio::sync::mpsc::unbounded_channel::<(f64, f64, Option<f64>, Option<f64>)>();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<
+            crate::location::LocationFix,
+        >();
+        let (cmd_tx, cmd_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::location::LocationCommand>();
+        *imp.location_commands.borrow_mut() = Some(cmd_tx);
 
-        // Start streaming location continuously in the background.
-        // This keeps the GeoClue session alive so GPS can improve over time.
+        // One background thread manages the portal session for the lifetime of
+        // the window; commands start and pause the stream on demand.
         std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .expect("tokio runtime");
-            rt.block_on(crate::location::stream_location(tx));
+            rt.block_on(crate::location::run_location_service(tx, cmd_rx));
         });
 
         // Consume fixes as they arrive; no polling timer is needed.
@@ -46,8 +50,18 @@ impl LociWindow {
             }
         });
 
-        // Location button: just re-centres the map on the latest known fix.
-        // No longer starts a new session — the stream is already running.
+        // Only keep the GPS stream running while the window is focused (so a
+        // fix is already warm when the user opens the map) or while active
+        // navigation needs fixes even in the background.
+        self.connect_is_active_notify(glib::clone!(
+            #[weak(rename_to = window)]
+            self,
+            move |_| window.update_location_streaming()
+        ));
+        self.update_location_streaming();
+
+        // Location button: re-centres the map on the latest known fix. The
+        // portal session itself is managed by update_location_streaming().
         imp.location_button.connect_clicked({
             let window_weak = self.downgrade();
             move |_| {
@@ -73,6 +87,28 @@ impl LociWindow {
             }
         });
 
+    }
+
+    /// Start or pause the portal location session according to whether it is
+    /// currently needed: active window (keeps GPS warm for fast first fixes)
+    /// or active navigation (must keep tracking in the background).
+    pub(super) fn update_location_streaming(&self) {
+        let should_stream = self.is_active() || self.imp().nav_controller.borrow().is_some();
+        let imp = self.imp();
+        if should_stream == imp.location_streaming.get() {
+            return;
+        }
+        let Some(cmd_tx) = imp.location_commands.borrow().as_ref().cloned() else {
+            return;
+        };
+        let command = if should_stream {
+            crate::location::LocationCommand::Start
+        } else {
+            crate::location::LocationCommand::Pause
+        };
+        if cmd_tx.send(command).is_ok() {
+            imp.location_streaming.set(should_stream);
+        }
     }
 
     /// Handle one location fix from the single app-wide stream.

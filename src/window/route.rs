@@ -50,22 +50,15 @@ impl LociWindow {
         *imp.preview_destination.borrow_mut() = Some(destination);
         *imp.preview_dest_name.borrow_mut() = dest_name.clone();
         *imp.pending_origin.borrow_mut() = Some(origin);
+        // Drop any previous route: Start must stay disabled until this request
+        // succeeds, otherwise it could launch the old route.
+        *imp.pending_route.borrow_mut() = None;
 
         // Show destination name and loading state immediately
         imp.route_dest_label.set_text(&dest_name);
         imp.route_distance_label.set_text("…");
         imp.route_time_label.set_text("");
-
-        // Disable Start if no GPS — navigation requires a real position fix
-        let has_gps = imp.current_location.borrow().is_some();
-        imp.route_start_button.set_sensitive(has_gps);
-        imp.route_start_button.set_tooltip_text(Some(
-            &if has_gps {
-                gettext("Start Navigation")
-            } else {
-                gettext("GPS required for navigation")
-            },
-        ));
+        imp.route_start_button.set_sensitive(false);
 
         imp.route_preview_revealer.set_reveal_child(true);
 
@@ -93,6 +86,11 @@ impl LociWindow {
                     glib::g_warning!("loci", "Routing request failed");
                     imp.route_distance_label.set_text("—");
                     imp.route_time_label.set_text("—");
+                    // Remove any previous route line so the preview does not
+                    // keep showing a route that no longer matches the labels.
+                    if let Some(layer) = imp.route_layer.borrow().clone() {
+                        layer.remove_all();
+                    }
                     window.show_toast(&gettext("Could not find a route"));
                     return;
                 };

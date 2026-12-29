@@ -205,6 +205,10 @@ mod imp {
         pub preview_total_duration: std::cell::Cell<f64>,
         // Whether overlay layers have been added to the map (done once after first renderer)
         pub map_initialized: std::cell::Cell<bool>,
+        // Controls the background location service: commands and whether the
+        // portal session is currently meant to be streaming.
+        pub location_commands: RefCell<Option<tokio::sync::mpsc::UnboundedSender<crate::location::LocationCommand>>>,
+        pub location_streaming: std::cell::Cell<bool>,
     }
 
     #[glib::object_subclass]
