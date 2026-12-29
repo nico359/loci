@@ -118,13 +118,14 @@ impl LociApplication {
 
     fn show_about(&self) {
         let window = self.active_window().unwrap();
+        let comments = gettext("A turn-by-turn navigation app for mobile Linux.\n\nBuilt with the assistance of AI (GitHub Copilot CLI, powered by Claude).");
         let about = adw::AboutDialog::builder()
             .application_name("Loci")
             .application_icon("io.github.nico359.loci")
             .developer_name("nico359")
             .version(VERSION)
             .developers(vec!["nico359", "GitHub Copilot CLI (Claude)"])
-            .comments("A turn-by-turn navigation app for mobile Linux.\n\nBuilt with the assistance of AI (GitHub Copilot CLI, powered by Claude).")
+            .comments(&comments)
             .website("https://github.com/nico359/loci")
             .issue_url("https://github.com/nico359/loci/issues")
             .license_type(gtk::License::Gpl30)
@@ -133,37 +134,35 @@ impl LociApplication {
             .copyright("© 2026 nico359")
             .build();
 
-        about.add_credit_section(
-            Some(&gettext("Inspired by")),
-            &["GNOME Maps by the GNOME Project https://apps.gnome.org/Maps/"],
+        let inspiration = gettext("GNOME Maps by the GNOME Project https://apps.gnome.org/Maps/");
+        about.add_credit_section(Some(&gettext("Inspired by")), &[inspiration.as_str()]);
+
+        about.add_legal_section(
+            &gettext("Disclaimer"),
+            None,
+            gtk::License::Custom,
+            Some(&gettext("For informational purposes only. Do not use while driving. Navigation data may be inaccurate or incomplete - never rely solely on this app for navigation or safety-critical decisions. No warranty is given for accuracy or fitness for any particular purpose.")),
         );
 
         about.add_legal_section(
-            "Disclaimer",
+            &gettext("Map Data"),
             None,
             gtk::License::Custom,
-            Some("For informational purposes only. Do not use while driving. Navigation data may be inaccurate or incomplete - never rely solely on this app for navigation or safety-critical decisions. No warranty is given for accuracy or fitness for any particular purpose."),
+            Some(&gettext("Map data by <a href=\"https://www.openstreetmap.org\">OpenStreetMap</a> and contributors, licensed under <a href=\"https://opendatacommons.org/licenses/odbl/\">ODbL</a>.")),
         );
 
         about.add_legal_section(
-            "Map Data",
+            &gettext("Map Tiles"),
             None,
             gtk::License::Custom,
-            Some("Map data by <a href=\"https://www.openstreetmap.org\">OpenStreetMap</a> and contributors, licensed under <a href=\"https://opendatacommons.org/licenses/odbl/\">ODbL</a>."),
+            Some(&gettext("Map tiles and style provided by <a href=\"https://openfreemap.org\">OpenFreeMap</a>, using the <a href=\"https://openmaptiles.org\">OpenMapTiles</a> schema.")),
         );
 
         about.add_legal_section(
-            "Map Tiles",
+            &gettext("Routing"),
             None,
             gtk::License::Custom,
-            Some("Map tiles and style provided by <a href=\"https://openfreemap.org\">OpenFreeMap</a>, using the <a href=\"https://openmaptiles.org\">OpenMapTiles</a> schema."),
-        );
-
-        about.add_legal_section(
-            "Routing",
-            None,
-            gtk::License::Custom,
-            Some("Turn-by-turn routing provided by <a href=\"http://project-osrm.org/\">OSRM</a> via <a href=\"https://routing.openstreetmap.de\">routing.openstreetmap.de</a>."),
+            Some(&gettext("Turn-by-turn routing provided by <a href=\"http://project-osrm.org/\">OSRM</a> via <a href=\"https://routing.openstreetmap.de\">routing.openstreetmap.de</a>.")),
         );
 
         about.present(Some(&window));

@@ -20,6 +20,8 @@
 
 //! Small, dependency-free helpers: geodesic maths and human-readable formatting.
 
+use gettextrs::gettext;
+
 /// Haversine distance in metres between two WGS-84 coordinates.
 pub(crate) fn haversine(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     const R: f64 = 6_371_000.0;
@@ -64,18 +66,18 @@ pub(crate) fn format_distance(meters: f64, units: Units) -> String {
     match units {
         Units::Metric => {
             if meters >= 1000.0 {
-                format!("{:.1} km", meters / 1000.0)
+                format!("{:.1} {}", meters / 1000.0, gettext("km"))
             } else {
-                format!("{} m", meters.round() as u32)
+                format!("{} {}", meters.round() as u32, gettext("m"))
             }
         }
         Units::Imperial => {
             // Show feet below 1000 ft and miles above, as navigation UIs do.
             let feet = meters * 3.280_839_895;
             if feet < 1000.0 {
-                format!("{} ft", feet.round() as u32)
+                format!("{} {}", feet.round() as u32, gettext("ft"))
             } else {
-                format!("{:.1} mi", meters / 1609.344)
+                format!("{:.1} {}", meters / 1609.344, gettext("mi"))
             }
         }
     }
@@ -87,11 +89,11 @@ pub(crate) fn format_duration(seconds: f64) -> String {
     let hours = total / 3600;
     let mins = (total % 3600) / 60;
     if hours > 0 {
-        format!("{} h {} min", hours, mins)
+        format!("{} {} {} {}", hours, gettext("h"), mins, gettext("min"))
     } else if mins == 0 {
-        "< 1 min".to_string()
+        gettext("< 1 min")
     } else {
-        format!("{} min", mins)
+        format!("{} {}", mins, gettext("min"))
     }
 }
 

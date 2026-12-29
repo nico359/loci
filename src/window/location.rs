@@ -11,6 +11,7 @@
  */
 
 use gtk::prelude::*;
+use gettextrs::gettext;
 use adw::subclass::prelude::*;
 use gtk::glib;
 use shumate::prelude::*;
@@ -104,7 +105,7 @@ impl LociWindow {
         {
             imp.route_start_button.set_sensitive(true);
             imp.route_start_button
-                .set_tooltip_text(Some("Start Navigation"));
+                .set_tooltip_text(Some(&gettext("Start Navigation")));
         }
 
         if imp.nav_controller.borrow().is_some() {

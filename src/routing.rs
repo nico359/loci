@@ -18,6 +18,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+use gettextrs::gettext;
 use gtk::glib;
 use ferrostar::routing_adapters::osrm::OsrmResponseParser;
 use ferrostar::routing_adapters::RouteResponseParser;
@@ -199,16 +200,50 @@ fn parse_maneuver_modifier(s: &str) -> Option<ManeuverModifier> {
     }
 }
 
-fn modifier_text(mmod: Option<ManeuverModifier>) -> &'static str {
+/// Substitute positional placeholders (`{0}`, `{1}`, ...) in an already
+/// translated template string.
+fn fill(template: String, args: &[&str]) -> String {
+    let mut out = template;
+    for (i, arg) in args.iter().enumerate() {
+        out = out.replace(&format!("{{{i}}}"), arg);
+    }
+    out
+}
+
+fn turn_phrase(mmod: Option<ManeuverModifier>) -> String {
     match mmod {
-        Some(ManeuverModifier::UTurn) => "make a U-turn",
-        Some(ManeuverModifier::SharpRight) => "turn sharp right",
-        Some(ManeuverModifier::Right) => "turn right",
-        Some(ManeuverModifier::SlightRight) => "keep right",
-        Some(ManeuverModifier::Straight) | None => "continue straight",
-        Some(ManeuverModifier::SlightLeft) => "keep left",
-        Some(ManeuverModifier::Left) => "turn left",
-        Some(ManeuverModifier::SharpLeft) => "turn sharp left",
+        Some(ManeuverModifier::UTurn) => gettext("Make a U-turn"),
+        Some(ManeuverModifier::SharpRight) => gettext("Turn sharp right"),
+        Some(ManeuverModifier::Right) => gettext("Turn right"),
+        Some(ManeuverModifier::SlightRight) => gettext("Keep right"),
+        Some(ManeuverModifier::Straight) | None => gettext("Continue straight"),
+        Some(ManeuverModifier::SlightLeft) => gettext("Keep left"),
+        Some(ManeuverModifier::Left) => gettext("Turn left"),
+        Some(ManeuverModifier::SharpLeft) => gettext("Turn sharp left"),
+    }
+}
+
+fn depart_direction(mmod: Option<ManeuverModifier>) -> String {
+    match mmod {
+        Some(ManeuverModifier::UTurn) => gettext("U-turn"),
+        Some(ManeuverModifier::SharpRight) => gettext("sharp right"),
+        Some(ManeuverModifier::Right) => gettext("right"),
+        Some(ManeuverModifier::SlightRight) => gettext("slightly right"),
+        Some(ManeuverModifier::Straight) | None => gettext("straight"),
+        Some(ManeuverModifier::SlightLeft) => gettext("slightly left"),
+        Some(ManeuverModifier::Left) => gettext("left"),
+        Some(ManeuverModifier::SharpLeft) => gettext("sharp left"),
+    }
+}
+
+fn side_word(mmod: Option<ManeuverModifier>) -> String {
+    match mmod {
+        Some(ManeuverModifier::Left)
+        | Some(ManeuverModifier::SlightLeft)
+        | Some(ManeuverModifier::SharpLeft)
+        | Some(ManeuverModifier::UTurn) => gettext("left"),
+        Some(ManeuverModifier::Straight) | None => gettext("straight"),
+        _ => gettext("right"),
     }
 }
 
@@ -218,77 +253,101 @@ fn synthesize_instruction(
     road_name: &str,
     exit_num: Option<u64>,
 ) -> String {
-    let onto = if road_name.is_empty() {
-        String::new()
-    } else {
-        format!(" onto {road_name}")
-    };
-    let on = if road_name.is_empty() {
-        String::new()
-    } else {
-        format!(" on {road_name}")
-    };
-
     match mtype {
         Some(ManeuverType::Depart) => {
-            if road_name.is_empty() { "Depart".into() }
-            else { format!("Head {}{on}", modifier_text(mmod).trim_start_matches("continue ").trim_start_matches("turn ")) }
+            if road_name.is_empty() {
+                gettext("Depart")
+            } else {
+                fill(
+                    gettext("Head {0} on {1}"),
+                    &[&depart_direction(mmod), road_name],
+                )
+            }
         }
-        Some(ManeuverType::Arrive) => "You have arrived at your destination".into(),
+        Some(ManeuverType::Arrive) => gettext("You have arrived at your destination"),
         Some(ManeuverType::Turn) | Some(ManeuverType::EndOfRoad) => {
-            let dir = modifier_text(mmod);
-            format!("{}{onto}", capitalize(dir))
+            let dir = turn_phrase(mmod);
+            if road_name.is_empty() {
+                dir
+            } else {
+                fill(gettext("{0} onto {1}"), &[&dir, road_name])
+            }
         }
         Some(ManeuverType::NewName) => {
-            if road_name.is_empty() { "Continue".into() }
-            else { format!("Continue{onto}") }
+            if road_name.is_empty() {
+                gettext("Continue")
+            } else {
+                fill(gettext("Continue onto {0}"), &[road_name])
+            }
         }
-        Some(ManeuverType::Continue) | Some(ManeuverType::Notification) => {
-            format!("Continue{on}")
+        Some(ManeuverType::Continue) | Some(ManeuverType::Notification) | None => {
+            if road_name.is_empty() {
+                gettext("Continue")
+            } else {
+                fill(gettext("Continue on {0}"), &[road_name])
+            }
         }
         Some(ManeuverType::Merge) => {
-            format!("Merge{onto}")
+            if road_name.is_empty() {
+                gettext("Merge")
+            } else {
+                fill(gettext("Merge onto {0}"), &[road_name])
+            }
         }
         Some(ManeuverType::OnRamp) => {
-            let dir = modifier_text(mmod);
-            format!("Take the ramp on the {}", dir.trim_start_matches("turn ").trim_start_matches("keep "))
+            fill(gettext("Take the ramp on the {0}"), &[&side_word(mmod)])
         }
         Some(ManeuverType::OffRamp) => {
-            format!("Take the exit{onto}")
+            if road_name.is_empty() {
+                gettext("Take the exit")
+            } else {
+                fill(gettext("Take the exit onto {0}"), &[road_name])
+            }
         }
         Some(ManeuverType::Fork) => {
             let side = match mmod {
-                Some(ManeuverModifier::Left) | Some(ManeuverModifier::SlightLeft) | Some(ManeuverModifier::SharpLeft) => "left",
-                _ => "right",
+                Some(ManeuverModifier::Left)
+                | Some(ManeuverModifier::SlightLeft)
+                | Some(ManeuverModifier::SharpLeft) => gettext("left"),
+                _ => gettext("right"),
             };
-            format!("Keep {side} at the fork{onto}")
+            if road_name.is_empty() {
+                fill(gettext("Keep {0} at the fork"), &[&side])
+            } else {
+                fill(
+                    gettext("Keep {0} at the fork onto {1}"),
+                    &[&side, road_name],
+                )
+            }
         }
         Some(ManeuverType::Roundabout) | Some(ManeuverType::Rotary) => {
             if let Some(n) = exit_num {
-                format!("Enter the roundabout and take the {n}{} exit", ordinal_suffix(n))
+                fill(
+                    gettext("Enter the roundabout and take exit {0}"),
+                    &[&n.to_string()],
+                )
             } else {
-                "Enter the roundabout".into()
+                gettext("Enter the roundabout")
             }
         }
         Some(ManeuverType::RoundaboutTurn) => {
-            let dir = modifier_text(mmod);
-            format!("{} on the roundabout{onto}", capitalize(dir))
+            let dir = turn_phrase(mmod);
+            if road_name.is_empty() {
+                fill(gettext("{0} on the roundabout"), &[&dir])
+            } else {
+                fill(
+                    gettext("{0} on the roundabout onto {1}"),
+                    &[&dir, road_name],
+                )
+            }
         }
         Some(ManeuverType::ExitRoundabout) | Some(ManeuverType::ExitRotary) => {
-            format!("Exit the roundabout{onto}")
+            if road_name.is_empty() {
+                gettext("Exit the roundabout")
+            } else {
+                fill(gettext("Exit the roundabout onto {0}"), &[road_name])
+            }
         }
-        None => {
-            if road_name.is_empty() { "Continue".into() }
-            else { format!("Continue{on}") }
-        }
-    }
-}
-
-fn capitalize(s: &str) -> String {
-    let mut c = s.chars();
-    match c.next() {
-        None => String::new(),
-        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
     }
 }
 
@@ -495,11 +554,47 @@ fn valhalla_maneuver_modifier(t: u64) -> Option<ManeuverModifier> {
     }
 }
 
-fn ordinal_suffix(n: u64) -> &'static str {
-    match n % 10 {
-        1 if n % 100 != 11 => "st",
-        2 if n % 100 != 12 => "nd",
-        3 if n % 100 != 13 => "rd",
-        _ => "th",
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn turn_instruction_includes_road() {
+        assert_eq!(
+            synthesize_instruction(
+                Some(ManeuverType::Turn),
+                Some(ManeuverModifier::Right),
+                "Main St",
+                None,
+            ),
+            "Turn right onto Main St"
+        );
+    }
+
+    #[test]
+    fn roundabout_and_depart_instructions() {
+        assert_eq!(
+            synthesize_instruction(
+                Some(ManeuverType::Roundabout),
+                None,
+                "",
+                Some(2),
+            ),
+            "Enter the roundabout and take exit 2"
+        );
+        assert_eq!(
+            synthesize_instruction(
+                Some(ManeuverType::Depart),
+                Some(ManeuverModifier::Straight),
+                "Main St",
+                None,
+            ),
+            "Head straight on Main St"
+        );
+    }
+
+    #[test]
+    fn fill_supports_positional_placeholders_in_any_order() {
+        assert_eq!(fill("{1} before {0}".to_string(), &["first", "second"]), "second before first");
     }
 }

@@ -11,6 +11,7 @@
  */
 
 use gtk::prelude::*;
+use gettextrs::gettext;
 use adw::subclass::prelude::*;
 use gtk::glib;
 use shumate::prelude::*;
@@ -135,7 +136,7 @@ impl LociWindow {
             let cookie = app.inhibit(
                 Some(self),
                 gtk::ApplicationInhibitFlags::IDLE,
-                Some("Turn-by-turn navigation is active"),
+                Some(&gettext("Turn-by-turn navigation is active")),
             );
             *imp.idle_inhibit.borrow_mut() = Some(cookie);
         }
@@ -368,7 +369,8 @@ impl LociWindow {
         // Update banner from trip state
         if matches!(new_state.trip_state(), TripState::Complete { .. }) {
             imp.nav_arriving.set(true);
-            imp.nav_instruction_label.set_text("You have arrived!");
+            imp.nav_instruction_label
+                .set_text(&gettext("You have arrived!"));
             imp.nav_distance_label.set_text("");
             imp.nav_maneuver_icon
                 .set_icon_name(Some("flag-filled-symbolic"));
@@ -404,7 +406,7 @@ impl LociWindow {
             if can_reroute {
                 *imp.last_reroute_at.borrow_mut() = Some(now);
                 imp.is_rerouting.set(true);
-                imp.nav_instruction_label.set_text("Rerouting…");
+                imp.nav_instruction_label.set_text(&gettext("Rerouting…"));
                 imp.nav_distance_label.set_text("");
                 if let Some(dest) = *imp.nav_destination.borrow() {
                     let from = (lat, lon);
@@ -579,7 +581,7 @@ impl LociWindow {
                     // remaining_steps[0] is the current step; [1] is the upcoming one.
                     .or_else(|| remaining_steps.get(1).map(|s| s.instruction.clone()))
                     .or_else(|| remaining_steps.first().and_then(|s| s.road_name.clone()))
-                    .unwrap_or_else(|| "Continue".to_string());
+                    .unwrap_or_else(|| gettext("Continue"));
                 // When the visual_instruction hasn't triggered yet, peek at the current step's
                 // (not-yet-active) visual instruction to get the correct upcoming maneuver icon.
                 let lookahead_vi = remaining_steps.first()

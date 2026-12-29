@@ -11,6 +11,7 @@
  */
 
 use gtk::prelude::*;
+use gettextrs::gettext;
 use adw::subclass::prelude::*;
 use gtk::glib;
 
@@ -58,11 +59,13 @@ impl LociWindow {
         // Disable Start if no GPS — navigation requires a real position fix
         let has_gps = imp.current_location.borrow().is_some();
         imp.route_start_button.set_sensitive(has_gps);
-        imp.route_start_button.set_tooltip_text(if has_gps {
-            Some("Start Navigation")
-        } else {
-            Some("GPS required for navigation")
-        });
+        imp.route_start_button.set_tooltip_text(Some(
+            &if has_gps {
+                gettext("Start Navigation")
+            } else {
+                gettext("GPS required for navigation")
+            },
+        ));
 
         imp.route_preview_revealer.set_reveal_child(true);
 
@@ -90,7 +93,7 @@ impl LociWindow {
                     glib::g_warning!("loci", "Routing request failed");
                     imp.route_distance_label.set_text("—");
                     imp.route_time_label.set_text("—");
-                    window.show_toast("Could not find a route");
+                    window.show_toast(&gettext("Could not find a route"));
                     return;
                 };
 
@@ -119,11 +122,13 @@ impl LociWindow {
                 // GPS may have arrived while the route was being fetched.
                 let has_gps = imp.current_location.borrow().is_some();
                 imp.route_start_button.set_sensitive(has_gps);
-                imp.route_start_button.set_tooltip_text(if has_gps {
-                    Some("Start Navigation")
-                } else {
-                    Some("GPS required for navigation")
-                });
+                imp.route_start_button.set_tooltip_text(Some(
+                    &if has_gps {
+                        gettext("Start Navigation")
+                    } else {
+                        gettext("GPS required for navigation")
+                    },
+                ));
             });
         });
     }

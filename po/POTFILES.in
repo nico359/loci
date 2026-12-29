@@ -3,4 +3,13 @@
 data/io.github.nico359.loci.desktop.in
 data/io.github.nico359.loci.metainfo.xml.in
 data/io.github.nico359.loci.gschema.xml
+src/application.rs
+src/geocoding.rs
+src/routing.rs
+src/shortcuts-dialog.ui
+src/util.rs
+src/window/location.rs
+src/window/map.rs
+src/window/navigation.rs
+src/window/route.rs
 src/window.ui

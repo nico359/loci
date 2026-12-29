@@ -11,6 +11,7 @@
  */
 
 use gtk::prelude::*;
+use gettextrs::gettext;
 use adw::subclass::prelude::*;
 use gtk::{gdk, gio, glib};
 use shumate::prelude::*;
@@ -136,7 +137,7 @@ impl LociWindow {
                         );
                         window.apply_renderer(json);
                     } else {
-                        window.show_toast("OSM Scout Server could not be started");
+                        window.show_toast(&gettext("OSM Scout Server could not be started"));
                         // Revert menu selection back to online
                         if let Some(action) = window.lookup_action("map-profile") {
                             if let Some(a) = action.downcast_ref::<gio::SimpleAction>() {
@@ -299,7 +300,7 @@ impl LociWindow {
             "housenumber" => {
                 let number = event.tag("housenumber").map(|s| s.to_string()).unwrap_or_default();
                 if number.is_empty() { return; }
-                (number, "House number".to_string())
+                (number, gettext("House number"))
             }
             _ => return,
         };

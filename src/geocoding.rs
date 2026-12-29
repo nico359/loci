@@ -18,6 +18,8 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+use gettextrs::gettext;
+
 use crate::util::haversine;
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -45,7 +47,7 @@ impl PhotonFeature {
             .as_str()
             .map(str::to_owned)
             .or_else(|| street_line.clone())
-            .unwrap_or_else(|| "Unknown place".to_owned());
+            .unwrap_or_else(|| gettext("Unknown place"));
 
         // Lead with the address (unless it is already the name), then the
         // administrative context, so addresses are distinguishable from POIs.
