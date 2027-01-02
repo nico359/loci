@@ -10,6 +10,7 @@
     <p>Loci is a navigation app designed for mobile Linux devices. It provides turn-by-turn directions with automatic rerouting when you leave the route, map rotation to follow your direction of travel, and a clean interface inspired by GNOME Maps.</p>
     <p>Location is sourced from the XDG Location Portal (GeoClue) and routing from OSRM in combination with Ferrostar. The map snaps the position indicator to the road when on-route. </p>
     <p>Disclaimer: For informational purposes only. Do not use while driving. Navigation data may be inaccurate or incomplete - never rely solely on this app for navigation or safety-critical decisions.</p>
+    <p>AI disclosure: This application was built with the assistance of AI tools.</p>
   </description>
 
   <icon type="stock">io.github.nico359.loci</icon>
@@ -59,6 +60,15 @@
 
 
   <releases>
+        <release version="0.4.2" date="2027-01-02">
+      <description translate="no">
+        <p>AppStream metadata and location dot fixes</p>
+        <ul>
+          <li>Add an AI disclosure to the app description shown by software centers</li>
+          <li>Restore smooth location dot animation between GPS fixes</li>
+        </ul>
+      </description>
+    </release>
         <release version="0.4.1" date="2026-12-29">
       <description translate="no">
         <p>Reliability, battery and pinch-zoom fixes</p>
