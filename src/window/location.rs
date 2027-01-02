@@ -16,6 +16,8 @@ use adw::subclass::prelude::*;
 use gtk::glib;
 use shumate::prelude::*;
 
+use crate::util::haversine;
+
 use super::LociWindow;
 
 impl LociWindow {
@@ -142,11 +144,32 @@ impl LociWindow {
 
         if imp.nav_controller.borrow().is_some() {
             self.handle_navigation_fix(lat, lon, heading, speed);
-        } else if let Some(marker) = imp.location_marker.borrow().as_ref() {
-            // When not navigating the render timer is not running, so place
-            // the dot straight from the fix.
-            marker.set_location(lat, lon);
+        } else {
+            self.animate_location_marker(lat, lon);
         }
+    }
+
+    /// Animate the location dot between fixes on the normal map view. The
+    /// render timer only lives for the duration of the animation, so a
+    /// stationary or backgrounded map never wakes up needlessly.
+    pub(super) fn animate_location_marker(&self, lat: f64, lon: f64) {
+        let imp = self.imp();
+        if imp.last_dot_pos.borrow().is_none() {
+            if let Some(marker) = imp.location_marker.borrow().as_ref() {
+                marker.set_location(lat, lon);
+            }
+            *imp.last_dot_pos.borrow_mut() = Some((lat, lon));
+            return;
+        }
+        let moved = imp
+            .last_dot_pos
+            .borrow()
+            .is_some_and(|(lat0, lon0)| haversine(lat0, lon0, lat, lon) > 0.05);
+        if !moved {
+            return;
+        }
+        super::navigation::start_marker_animation(imp, (lat, lon));
+        self.install_render_timer();
     }
 
 }

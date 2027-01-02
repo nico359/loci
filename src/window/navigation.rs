@@ -567,6 +567,11 @@ impl LociWindow {
         *imp.reroute_result.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.remove_render_timer();
         imp.route_geometry.borrow_mut().clear();
+        *imp.extrap_fix0.borrow_mut() = None;
+        *imp.extrap_fix1.borrow_mut() = None;
+        *imp.anim_from.borrow_mut() = None;
+        *imp.anim_to.borrow_mut() = None;
+        *imp.anim_start.borrow_mut() = None;
         *imp.last_dot_pos.borrow_mut() = None;
         // Release screen idle inhibit
         if let Some(cookie) = imp.idle_inhibit.borrow_mut().take() {
@@ -654,41 +659,73 @@ impl LociWindow {
                 //   • maximum extrapolation distance 100 m (prevents runaway on bad data)
                 let fix0 = *imp.extrap_fix0.borrow();
                 let fix1 = *imp.extrap_fix1.borrow();
+                let navigating = imp.nav_controller.borrow().is_some();
 
-                let pos = if let Some((lat1, lon1, t1)) = fix1 {
-                    if let Some((lat0, lon0, t0)) = fix0 {
+                let mut extrapolated = false;
+                let mut pos = if let Some((lat1, lon1, _)) = fix1 {
+                    (lat1, lon1)
+                } else {
+                    imp.last_dot_pos.borrow().unwrap_or((f64::NAN, f64::NAN))
+                };
+
+                // Only extrapolate during active navigation; this state is
+                // updated from navigation's snapped fixes.
+                if navigating {
+                    if let (Some((lat1, lon1, t1)), Some((lat0, lon0, t0))) = (fix1, fix0) {
                         let dt_between = (t1 - t0).as_secs_f64();
-                        let dt_after   = t1.elapsed().as_secs_f64();
+                        let dt_after = t1.elapsed().as_secs_f64();
                         if dt_between > 0.05 && dt_between < 2.1 && dt_after < 2.0 {
                             let speed = haversine(lat0, lon0, lat1, lon1) / dt_between;
-                            let advance = (speed * dt_after).min(100.0);
-                            // During navigation, follow the cached route geometry so
-                            // the dot rounds corners instead of cutting across them.
-                            let geometry = imp.route_geometry.borrow();
-                            if geometry.len() >= 2 {
-                                advance_along_polyline(&geometry, (lat1, lon1), advance)
-                            } else {
-                                // No route geometry (not navigating, or off route):
-                                // fall back to a straight-line projection.
-                                let vel_lat = (lat1 - lat0) / dt_between;
-                                let vel_lon = (lon1 - lon0) / dt_between;
-                                let elat = lat1 + vel_lat * dt_after;
-                                let elon = lon1 + vel_lon * dt_after;
-                                if haversine(lat1, lon1, elat, elon) < 100.0 {
-                                    (elat, elon)
+                            if speed > 0.05 {
+                                extrapolated = true;
+                                let advance = (speed * dt_after).min(100.0);
+                                // During navigation, follow the cached route geometry so
+                                // the dot rounds corners instead of cutting across them.
+                                let geometry = imp.route_geometry.borrow();
+                                pos = if geometry.len() >= 2 {
+                                    advance_along_polyline(&geometry, (lat1, lon1), advance)
                                 } else {
-                                    (lat1, lon1)
-                                }
+                                    // No route geometry (off route): straight-line projection.
+                                    let vel_lat = (lat1 - lat0) / dt_between;
+                                    let vel_lon = (lon1 - lon0) / dt_between;
+                                    let elat = lat1 + vel_lat * dt_after;
+                                    let elon = lon1 + vel_lon * dt_after;
+                                    if haversine(lat1, lon1, elat, elon) < 100.0 {
+                                        (elat, elon)
+                                    } else {
+                                        (lat1, lon1)
+                                    }
+                                };
                             }
-                        } else {
-                            (lat1, lon1)
                         }
-                    } else {
-                        (lat1, lon1)
                     }
-                } else {
+                }
+
+                // Fallback: interpolate from the last displayed position toward
+                // the newest fix. This also animates the dot outside navigation.
+                if !extrapolated {
+                    let anim_start = *imp.anim_start.borrow();
+                    let anim_from = *imp.anim_from.borrow();
+                    let anim_to = *imp.anim_to.borrow();
+                    if let (Some(start), Some(from), Some(to)) = (anim_start, anim_from, anim_to) {
+                        let t = (start.elapsed().as_secs_f64() / MARKER_ANIM_SECS).min(1.0);
+                        pos = (
+                            from.0 + (to.0 - from.0) * t,
+                            from.1 + (to.1 - from.1) * t,
+                        );
+                        if t >= 1.0 {
+                            *imp.anim_start.borrow_mut() = None;
+                        }
+                    }
+                }
+
+                if pos.0.is_nan() || pos.1.is_nan() {
+                    if !navigating && imp.anim_start.borrow().is_none() {
+                        *imp.render_timer.borrow_mut() = None;
+                        return glib::ControlFlow::Break;
+                    }
                     return glib::ControlFlow::Continue;
-                };
+                }
                 let (lat, lon) = pos;
 
                 // Only touch the marker when the dot moved enough to matter.
@@ -707,7 +744,7 @@ impl LociWindow {
 
                 // During navigation, keep the camera on the user unless they have
                 // panned or zoomed away; the location button re-centres.
-                if imp.nav_controller.borrow().is_some() {
+                if navigating {
                     if let Some(viewport) = imp.map.viewport() {
                         if imp.following.get() {
                             let moved = imp.last_set_location.get().is_some_and(|(llat, llon)| {
@@ -764,6 +801,13 @@ impl LociWindow {
                             }
                         }
                     }
+                }
+
+                // Outside navigation the timer only needs to run while a marker
+                // animation is in progress; stop it once the dot is settled.
+                if !navigating && imp.anim_start.borrow().is_none() {
+                    *imp.render_timer.borrow_mut() = None;
+                    return glib::ControlFlow::Break;
                 }
                 glib::ControlFlow::Continue
             }
@@ -905,13 +949,37 @@ fn maneuver_icon(
 /// `on_select` is called on the main thread when the user taps a result row.
 /// It receives a clone of the selected `PhotonFeature`.
 
+/// Duration of the fallback marker interpolation between two fixes. A new fix
+/// restarts the animation from the currently displayed position, so movement
+/// stays continuous even if fixes are irregular.
+const MARKER_ANIM_SECS: f64 = 1.0;
+
+/// Start an animation of the marker from its currently displayed position to
+/// `to`. Used as a fallback when velocity extrapolation is not usable and for
+/// non-navigation location updates.
+pub(super) fn start_marker_animation(imp: &imp::LociWindow, to: (f64, f64)) {
+    let from = imp.last_dot_pos.borrow().unwrap_or(to);
+    if haversine(from.0, from.1, to.0, to.1) <= 0.05 {
+        return;
+    }
+    *imp.anim_from.borrow_mut() = Some(from);
+    *imp.anim_to.borrow_mut() = Some(to);
+    *imp.anim_start.borrow_mut() = Some(std::time::Instant::now());
+}
+
 /// Push a new GPS fix into the two-slot linear-extrapolation buffer.
 /// fix0 ← old fix1, fix1 ← (lat, lon, now).
 fn push_extrap_fix(imp: &imp::LociWindow, lat: f64, lon: f64) {
-    let now  = std::time::Instant::now();
+    let now = std::time::Instant::now();
     let prev = *imp.extrap_fix1.borrow();
     *imp.extrap_fix0.borrow_mut() = prev;
     *imp.extrap_fix1.borrow_mut() = Some((lat, lon, now));
+    // Keep a fallback interpolation target in case extrapolation is invalid
+    // for this pair of fixes (or the dot is off route).
+    let from = imp.last_dot_pos.borrow().unwrap_or((lat, lon));
+    *imp.anim_from.borrow_mut() = Some(from);
+    *imp.anim_to.borrow_mut() = Some((lat, lon));
+    *imp.anim_start.borrow_mut() = Some(now);
 }
 
 /// Set a new heading animation target (degrees clockwise from north).
